@@ -1,6 +1,35 @@
 //! Session modes, models and config options.
 
 use super::*;
+use futures::FutureExt;
+
+/// Something the user can change about a session.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Setting {
+    /// A session config option, by id.
+    Config(String),
+    /// The mode of an agent without a config option for it.
+    Mode,
+    /// The model of an agent without a config option for it.
+    Model,
+}
+
+/// Outcome of a requested setting change.
+pub struct SettingChange {
+    setting: Setting,
+    value: Value,
+    previous: Option<Value>,
+    save_pref: bool,
+    /// The config options after the change, if the agent sent them.
+    result: Result<Vec<SessionConfigOption>, RpcError>,
+}
+
+fn entry_label(entries: Vec<(String, String, Option<String>)>, id: &str) -> String {
+    entries
+        .into_iter()
+        .find(|(entry, _, _)| entry == id)
+        .map_or_else(|| id.to_string(), |(_, name, _)| name)
+}
 
 impl App {
     pub fn config_by_category(&self, cat: &str) -> Option<&SessionConfigOption> {
@@ -53,13 +82,7 @@ impl App {
 
     pub fn current_mode_label(&self) -> Option<String> {
         let id = self.current_mode_id()?;
-        Some(
-            self.mode_entries()
-                .into_iter()
-                .find(|(mid, _, _)| *mid == id)
-                .map(|(_, name, _)| name)
-                .unwrap_or(id),
-        )
+        Some(entry_label(self.mode_entries(), &id))
     }
 
     pub fn model_entries(&self) -> Vec<(String, String, Option<String>)> {
@@ -93,19 +116,7 @@ impl App {
 
     pub fn current_model_label(&self) -> Option<String> {
         let id = self.current_model_id()?;
-        Some(
-            self.model_entries()
-                .into_iter()
-                .find(|(mid, _, _)| *mid == id)
-                .map(|(_, name, _)| name)
-                .unwrap_or(id),
-        )
-    }
-
-    pub(super) fn set_local_config_value(&mut self, config_id: &str, value: Value) {
-        if let Some(opt) = self.config_options.iter_mut().find(|o| o.id == config_id) {
-            opt.current_value = value;
-        }
+        Some(entry_label(self.model_entries(), &id))
     }
 
     pub(super) fn save_last_mode(&mut self, mode_id: &str) {
@@ -130,71 +141,138 @@ impl App {
         self.store.save_prefs(&self.prefs);
     }
 
-    pub fn set_config_select(&mut self, config_id: String, value: String) {
-        self.set_config_select_inner(config_id, value, true);
+    pub fn set_config_select(&mut self, config_id: String, value: String) -> bool {
+        self.change_setting(Setting::Config(config_id), Value::String(value), true)
     }
 
-    pub(super) fn set_config_select_inner(
-        &mut self,
-        config_id: String,
-        value: String,
-        save_pref: bool,
-    ) {
-        if save_pref {
-            if self
-                .config_by_category("mode")
-                .is_some_and(|o| o.id == config_id)
-            {
-                self.save_last_mode(&value);
-            } else if self
-                .config_by_category("model")
-                .is_some_and(|o| o.id == config_id)
-            {
-                self.save_last_model(&value);
+    pub fn set_config_bool(&mut self, config_id: String, value: bool) -> bool {
+        self.change_setting(Setting::Config(config_id), Value::Bool(value), true)
+    }
+
+    /// Whether the agent answered every requested change.
+    #[cfg(test)]
+    pub fn settings_settled(&self) -> bool {
+        self.settings_in_flight == 0
+    }
+
+    fn setting_value(&mut self, setting: &Setting) -> Option<Value> {
+        match setting {
+            Setting::Config(id) => self
+                .config_options
+                .iter()
+                .find(|o| o.id == *id)
+                .map(|o| o.current_value.clone()),
+            Setting::Mode => self.modes.as_ref().map(|m| (*m.current_mode_id).into()),
+            Setting::Model => self
+                .legacy_models
+                .as_ref()
+                .map(|m| (*m.current_model_id).into()),
+        }
+    }
+
+    fn set_setting_value(&mut self, setting: &Setting, value: Value) {
+        match setting {
+            Setting::Config(id) => {
+                if let Some(opt) = self.config_options.iter_mut().find(|o| o.id == *id) {
+                    opt.current_value = value;
+                }
+            }
+            Setting::Mode => {
+                if let (Some(m), Value::String(id)) = (self.modes.as_mut(), value) {
+                    m.current_mode_id = id;
+                }
+            }
+            Setting::Model => {
+                if let (Some(m), Value::String(id)) = (self.legacy_models.as_mut(), value) {
+                    m.current_model_id = id;
+                }
             }
         }
-        let (Some(client), Some(sid)) = (self.client.clone(), self.session_id.clone()) else {
-            return;
-        };
-        self.set_local_config_value(&config_id, Value::String(value.clone()));
-        let tx = self.msg_tx.clone();
-        tokio::spawn(async move {
-            match client
-                .set_config_option_select(&sid, &config_id, &value)
-                .await
-            {
-                Ok(r) => {
-                    let _ = tx.send(AppMsg::ConfigOptions(r.config_options));
-                }
-                Err(e) => {
-                    let _ = tx.send(AppMsg::Error(format!(
-                        "Could not set {config_id}: {}",
-                        e.message
-                    )));
-                }
-            }
-        });
     }
 
-    pub fn set_config_bool(&mut self, config_id: String, value: bool) {
+    /// Shows the new value at once and asks the agent to change it. If the agent refuses, the old
+    /// value is restored. Returns `false` when there is no session to change.
+    fn change_setting(&mut self, setting: Setting, value: Value, save_pref: bool) -> bool {
         let (Some(client), Some(sid)) = (self.client.clone(), self.session_id.clone()) else {
-            return;
+            self.toast("No open session", true);
+            return false;
         };
-        self.set_local_config_value(&config_id, Value::Bool(value));
-        let tx = self.msg_tx.clone();
-        tokio::spawn(async move {
-            match client.set_config_option_bool(&sid, &config_id, value).await {
-                Ok(r) => {
-                    let _ = tx.send(AppMsg::ConfigOptions(r.config_options));
+        let previous = self.setting_value(&setting);
+        self.set_setting_value(&setting, value.clone());
+        self.settings_in_flight += 1;
+        let tx = self.session_sender();
+        let id = value.as_str().unwrap_or_default().to_string();
+        let mut change = SettingChange {
+            setting,
+            value,
+            previous,
+            save_pref,
+            result: Ok(Vec::new()),
+        };
+        match &change.setting {
+            Setting::Config(config_id) => {
+                let response = client.set_config_option(&sid, config_id, &change.value);
+                tokio::spawn(async move {
+                    change.result = response.await.map(|r| r.config_options);
+                    tx.send(AppMsg::SettingChanged(change));
+                });
+            }
+            Setting::Mode | Setting::Model => {
+                let response = if matches!(change.setting, Setting::Mode) {
+                    client.set_mode(&sid, &id).left_future()
+                } else {
+                    client.set_model_legacy(&sid, &id).right_future()
+                };
+                tokio::spawn(async move {
+                    change.result = response.await.map(|_| Vec::new());
+                    tx.send(AppMsg::SettingChanged(change));
+                });
+            }
+        }
+        true
+    }
+
+    pub(super) fn on_setting_changed(&mut self, change: SettingChange) {
+        self.settings_in_flight = self.settings_in_flight.saturating_sub(1);
+        match change.result {
+            Ok(options) => {
+                // Each reply lists every option. While other changes are on their way, that list
+                // would briefly undo them on screen.
+                if !options.is_empty() && self.settings_in_flight == 0 {
+                    self.config_options = options;
                 }
-                Err(e) => {
-                    let _ = tx.send(AppMsg::Error(format!(
-                        "Could not set {config_id}: {}",
-                        e.message
-                    )));
+                if change.save_pref
+                    && let Some(value) = change.value.as_str()
+                {
+                    let is = |cat| match &change.setting {
+                        Setting::Config(id) => {
+                            self.config_by_category(cat).is_some_and(|o| o.id == *id)
+                        }
+                        Setting::Mode => cat == "mode",
+                        Setting::Model => cat == "model",
+                    };
+                    if is("mode") {
+                        self.save_last_mode(value);
+                    } else if is("model") {
+                        self.save_last_model(value);
+                    }
                 }
             }
-        });
+            Err(e) => {
+                if self.setting_value(&change.setting).as_ref() == Some(&change.value)
+                    && let Some(previous) = change.previous
+                {
+                    self.set_setting_value(&change.setting, previous);
+                }
+                let what = match &change.setting {
+                    Setting::Config(id) => id.as_str(),
+                    Setting::Mode => "mode",
+                    Setting::Model => "model",
+                };
+                self.toast(format!("Could not set {what}: {}", e.user_message()), true);
+            }
+        }
+        self.send_next_queued();
     }
 
     pub fn apply_mode(&mut self, mode_id: &str) {
@@ -202,48 +280,26 @@ impl App {
     }
 
     pub(super) fn apply_mode_inner(&mut self, mode_id: &str, show_toast: bool, save_pref: bool) {
-        if let Some(opt) = self
-            .config_by_category("mode")
-            .filter(|o| !o.is_boolean())
-            .cloned()
-        {
-            self.set_config_select_inner(opt.id, mode_id.to_string(), save_pref);
-        } else if self.modes.is_some() {
-            if save_pref {
-                self.save_last_mode(mode_id);
-            }
-            let (Some(client), Some(sid)) = (self.client.clone(), self.session_id.clone()) else {
-                return;
-            };
-            if let Some(m) = self.modes.as_mut() {
-                m.current_mode_id = mode_id.to_string();
-            }
-            let tx = self.msg_tx.clone();
-            let mode = mode_id.to_string();
-            tokio::spawn(async move {
-                if let Err(e) = client.set_mode(&sid, &mode).await {
-                    let _ = tx.send(AppMsg::Error(format!("Could not set mode: {}", e.message)));
+        let setting = match self.config_by_category("mode").filter(|o| !o.is_boolean()) {
+            Some(opt) => Setting::Config(opt.id.clone()),
+            None if self.modes.is_some() => Setting::Mode,
+            None => {
+                if show_toast {
+                    self.toast("This agent does not expose modes", true);
                 }
-            });
-        } else {
-            if show_toast {
-                self.toast("This agent does not expose modes", true);
+                return;
             }
-            return;
-        }
-        if show_toast {
-            let name = self
-                .mode_entries()
-                .into_iter()
-                .find(|(id, _, _)| id == mode_id)
-                .map(|(_, n, _)| n)
-                .unwrap_or_else(|| mode_id.to_string());
+        };
+        if self.change_setting(setting, mode_id.into(), save_pref) && show_toast {
+            let name = entry_label(self.mode_entries(), mode_id);
             let lower = mode_id.to_lowercase();
-            if lower.contains("yolo") || lower.contains("bypass") {
-                self.toast(format!("Mode → {name} (tools run without review)"), false);
+            let unsafe_mode = lower.contains("yolo") || lower.contains("bypass");
+            let note = if unsafe_mode {
+                " (tools run without review)"
             } else {
-                self.toast(format!("Mode → {name}"), false);
-            }
+                ""
+            };
+            self.toast(format!("Mode → {name}{note}"), false);
         }
     }
 
@@ -252,42 +308,18 @@ impl App {
     }
 
     pub(super) fn apply_model_inner(&mut self, model_id: &str, show_toast: bool, save_pref: bool) {
-        if let Some(opt) = self
-            .config_by_category("model")
-            .filter(|o| !o.is_boolean())
-            .cloned()
-        {
-            self.set_config_select_inner(opt.id, model_id.to_string(), save_pref);
-        } else if self.legacy_models.is_some() {
-            if save_pref {
-                self.save_last_model(model_id);
-            }
-            let (Some(client), Some(sid)) = (self.client.clone(), self.session_id.clone()) else {
-                return;
-            };
-            if let Some(m) = self.legacy_models.as_mut() {
-                m.current_model_id = model_id.to_string();
-            }
-            let tx = self.msg_tx.clone();
-            let model = model_id.to_string();
-            tokio::spawn(async move {
-                if let Err(e) = client.set_model_legacy(&sid, &model).await {
-                    let _ = tx.send(AppMsg::Error(format!("Could not set model: {}", e.message)));
+        let setting = match self.config_by_category("model").filter(|o| !o.is_boolean()) {
+            Some(opt) => Setting::Config(opt.id.clone()),
+            None if self.legacy_models.is_some() => Setting::Model,
+            None => {
+                if show_toast {
+                    self.toast("This agent does not expose model selection", true);
                 }
-            });
-        } else {
-            if show_toast {
-                self.toast("This agent does not expose model selection", true);
+                return;
             }
-            return;
-        }
-        if show_toast {
-            let name = self
-                .model_entries()
-                .into_iter()
-                .find(|(id, _, _)| id == model_id)
-                .map(|(_, n, _)| n)
-                .unwrap_or_else(|| model_id.to_string());
+        };
+        if self.change_setting(setting, model_id.into(), save_pref) && show_toast {
+            let name = entry_label(self.model_entries(), model_id);
             self.toast(format!("Model → {name}"), false);
         }
     }

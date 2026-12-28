@@ -6,80 +6,31 @@ impl App {
     pub fn handle_msg(&mut self, msg: AppMsg) {
         self.dirty = true;
         match msg {
+            AppMsg::Scoped { epoch, msg } => {
+                if epoch == self.session_epoch {
+                    self.handle_msg(*msg);
+                }
+            }
             AppMsg::Connected {
                 instance,
                 client,
                 init,
             } => {
-                if instance != self.connect_generation {
-                    tokio::spawn(async move { client.shutdown().await });
-                    return;
+                // A replaced connection was already shut down.
+                if instance == self.connect_generation {
+                    self.on_connected(client, *init);
                 }
-                self.client = Some(client);
-                self.init = Some(init);
-                self.status = ConnectionStatus::Connected;
-                let action = self.pending_action.take().unwrap_or(SessionAction::New);
-                self.open_session(action);
             }
             AppMsg::ConnectFailed { instance, error } => {
-                if instance != self.connect_generation {
-                    return;
+                if instance == self.connect_generation {
+                    self.on_connect_failed(&error);
                 }
-                self.status = ConnectionStatus::Disconnected;
-                self.error(format!(
-                    "Could not start agent \"{}\" ({}): {error}",
-                    self.profile.id,
-                    self.profile.command_line_display()
-                ));
-                self.append_stderr_hint();
-                self.info("Press Ctrl+G to choose another agent, or Ctrl+P → Reconnect.");
             }
-            AppMsg::SessionOpened(opened) => self.on_session_opened(opened),
+            AppMsg::SessionOpened(opened) => self.on_session_opened(*opened),
             AppMsg::SessionOpenFailed { action, error } => {
-                self.opening = false;
-                let buffered = std::mem::take(&mut self.pending_updates);
-                drop(buffered);
-                if error.is_auth_required() {
-                    self.status = ConnectionStatus::AuthRequired;
-                    self.pending_action = Some(action);
-                    self.error("The agent requires authentication.");
-                    self.open_auth_picker();
-                    return;
-                }
-                if matches!(action, SessionAction::RewindFork { .. }) {
-                    if let SessionAction::RewindFork {
-                        fallback_context, ..
-                    } = action
-                    {
-                        self.open_session(SessionAction::RewindNew { fallback_context });
-                    }
-                    return;
-                }
-                if matches!(action, SessionAction::RewindNew { .. }) {
-                    self.pending_session_overrides = None;
-                    if let SessionAction::RewindNew { fallback_context } = action {
-                        self.pending_rewind_context = fallback_context;
-                    }
-                    self.toast("Could not reset agent session; rewound locally", true);
-                    return;
-                }
-                self.error(format!("Could not open the session: {}", error.message));
-                if matches!(
-                    action,
-                    SessionAction::Load { .. }
-                        | SessionAction::Resume { .. }
-                        | SessionAction::ContinueLast
-                ) {
-                    self.info("Starting a new session instead.");
-                    self.open_session(SessionAction::New);
-                }
+                self.on_session_open_failed(action, error);
             }
-            AppMsg::PromptDone { session_id, result } => {
-                if self.session_id.as_deref() != Some(session_id.as_str()) {
-                    return;
-                }
-                self.on_prompt_done(result);
-            }
+            AppMsg::PromptDone(result) => self.on_prompt_done(result),
             AppMsg::SteerResult {
                 text,
                 attachments,
@@ -119,36 +70,31 @@ impl App {
                     state.selected = 0;
                 }
             }
-            AppMsg::SessionDeleted(id) => {
-                self.store.remove_session_record(&self.profile.id, &id);
+            AppMsg::SessionDeleted {
+                agent_id,
+                session_id,
+            } => {
+                self.store.remove_session_record(&agent_id, &session_id);
                 if let Some(ActiveModal::Sessions(state)) = self.modal.as_mut() {
-                    state.sessions.retain(|s| s.session_id != id);
-                    state.selected = state.selected.min(state.sessions.len().saturating_sub(1));
+                    state.sessions.retain(|s| s.session_id != session_id);
+                    let len = state.filtered_indices().len();
+                    state.selected = state.selected.min(len.saturating_sub(1));
                 }
                 self.toast("Session deleted", false);
             }
-            AppMsg::ConfigOptions(opts) => {
-                if !opts.is_empty() {
-                    self.config_options = opts;
-                    if !self.replaying && !self.opening {
-                        if let Some(m) = self.current_mode_id() {
-                            self.save_last_mode(&m);
-                        }
-                        if let Some(m) = self.current_model_id() {
-                            self.save_last_model(&m);
-                        }
+            AppMsg::SettingChanged(change) => self.on_setting_changed(change),
+            AppMsg::AuthDone { instance, result } => {
+                if instance != self.connect_generation {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        self.toast("Authenticated", false);
+                        self.after_auth_success();
                     }
+                    Err(e) => self.error(format!("Authentication failed: {}", e.user_message())),
                 }
             }
-            AppMsg::AuthDone(result) => match result {
-                Ok(()) => {
-                    self.toast("Authenticated", false);
-                    self.after_auth_success();
-                }
-                Err(e) => {
-                    self.error(format!("Authentication failed: {}", e.message));
-                }
-            },
             AppMsg::FileIndex(files) => {
                 self.file_index = Some(files);
                 self.file_index_loading = false;
@@ -174,6 +120,14 @@ impl App {
         self.error(format!("Agent stderr:\n{}", tail.join("\n")));
     }
 
+    /// Handles an event unless it comes from a connection that was replaced.
+    pub fn handle_agent_event(&mut self, ev: AgentEvent) {
+        // Dropping a stale permission or elicitation request answers it with "cancelled".
+        if ev.instance == self.connect_generation {
+            self.handle_acp(ev.event);
+        }
+    }
+
     pub fn handle_acp(&mut self, ev: AcpEvent) {
         match ev {
             AcpEvent::RpcLog(entry) => {
@@ -197,10 +151,8 @@ impl App {
             AcpEvent::SessionUpdate(n) => {
                 if self.opening {
                     self.pending_updates.push(n);
-                } else if self.session_id.as_deref() == Some(n.session_id.as_str()) {
-                    self.apply_session_update(n);
                 } else {
-                    self.route_foreign_update(n);
+                    self.on_session_update(n);
                 }
             }
             AcpEvent::PermissionRequest(p) => self.on_permission_request(p),
@@ -269,19 +221,7 @@ impl App {
                         .collect();
                 }
             }
-            AcpEvent::Disconnected { instance, reason } => {
-                if instance != self.connect_generation {
-                    return;
-                }
-                self.client = None;
-                self.status = ConnectionStatus::Disconnected;
-                self.busy = false;
-                self.opening = false;
-                self.cancel_all_interactions();
-                self.error(format!("Agent disconnected: {reason}"));
-                self.append_stderr_hint();
-                self.info("Press Ctrl+P → Reconnect, or Ctrl+G to choose another agent.");
-            }
+            AcpEvent::Disconnected { reason } => self.on_disconnected(&reason),
             AcpEvent::RpcLog(_) | AcpEvent::StderrLine(_) => {}
         }
     }

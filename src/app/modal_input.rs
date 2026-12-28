@@ -115,14 +115,19 @@ impl App {
                             if self.caps().supports_delete_session() {
                                 if let Some(client) = self.client.clone() {
                                     let tx = self.msg_tx.clone();
+                                    let agent_id = self.profile.id.clone();
+                                    let response = client.delete_session(&id);
                                     tokio::spawn(async move {
-                                        let _ = match client.delete_session(&id).await {
-                                            Ok(_) => tx.send(AppMsg::SessionDeleted(id)),
-                                            Err(e) => tx.send(AppMsg::Error(format!(
+                                        let _ = tx.send(match response.await {
+                                            Ok(_) => AppMsg::SessionDeleted {
+                                                agent_id,
+                                                session_id: id,
+                                            },
+                                            Err(e) => AppMsg::Error(format!(
                                                 "Delete failed: {}",
-                                                e.message
-                                            ))),
-                                        };
+                                                e.user_message()
+                                            )),
+                                        });
                                     });
                                 }
                             } else {

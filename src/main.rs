@@ -2,7 +2,11 @@ mod acp;
 mod app;
 mod cli;
 mod config;
+#[cfg(test)]
+mod e2e_tests;
 mod state;
+#[cfg(test)]
+mod test_support;
 #[cfg(test)]
 mod tests;
 mod ui;
@@ -13,7 +17,6 @@ use crate::config::{AppStateStore, ResolvedAgentProfile, load_agents};
 use crate::state::ExternalTerminalCommand;
 use crate::ui::theme::Theme;
 use anyhow::{Context, Result, bail};
-use base64::Engine;
 use clap::Parser;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
@@ -29,7 +32,8 @@ use futures::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::io::{Stdout, Write};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 type Tui = Terminal<CrosstermBackend<Stdout>>;
@@ -91,7 +95,11 @@ fn resolve_profile(
     profiles.first().cloned().context("acp.json has no agents")
 }
 
+/// Runs an interactive command (such as a login flow) while the TUI is suspended.
 async fn run_external(cmd: &ExternalTerminalCommand) -> (bool, String) {
+    // With a handler installed, Ctrl+C ends only the command and not the TUI that waits for it.
+    #[cfg(unix)]
+    let _interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt());
     println!(
         "\n\x1b[1m▶ {}\x1b[0m  ({} {})\n",
         cmd.label,
@@ -106,9 +114,26 @@ async fn run_external(cmd: &ExternalTerminalCommand) -> (bool, String) {
         .await;
     match status {
         Ok(s) if s.success() => (true, String::new()),
-        Ok(s) => (false, format!("exit status {s}")),
+        Ok(s) => (false, s.to_string()),
         Err(e) => (false, e.to_string()),
     }
+}
+
+/// Messages of panics in background tasks, printed after the TUI is gone.
+static TASK_PANICS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn install_panic_hook(keyboard_enhanced: bool) {
+    let main_thread = std::thread::current().id();
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().id() == main_thread {
+            leave_tui(keyboard_enhanced);
+            default_hook(info);
+        } else if let Ok(mut panics) = TASK_PANICS.lock() {
+            // The app keeps running, so do not print over it.
+            panics.push(info.to_string());
+        }
+    }));
 }
 
 fn emit_osc52(b64: &str) {
@@ -128,27 +153,49 @@ fn emit_osc52(b64: &str) {
     let _ = out.flush();
 }
 
+/// Shortest time between two frames, so that a fast stream does not redraw for every token.
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
+/// Resolves when the terminal goes away or the process is asked to stop.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let (Ok(mut hup), Ok(mut term)) = (
+            signal(SignalKind::hangup()),
+            signal(SignalKind::terminate()),
+        ) {
+            tokio::select! {
+                _ = hup.recv() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    std::future::pending::<()>().await
+}
+
 async fn run_app(
-    mut terminal: Tui,
-    mut app: App,
+    terminal: &mut Tui,
+    app: &mut App,
     keyboard_enhanced: bool,
-    mut acp_rx: mpsc::UnboundedReceiver<acp::client::AcpEvent>,
+    mut acp_rx: mpsc::UnboundedReceiver<acp::client::AgentEvent>,
     mut msg_rx: mpsc::UnboundedReceiver<AppMsg>,
-) -> Result<App> {
+) -> Result<()> {
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(80));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut next_frame = Instant::now();
+    let mut shutdown = std::pin::pin!(shutdown_signal());
 
-    loop {
-        if app.dirty {
-            terminal.draw(|f| ui::render::draw(f, &mut app))?;
+    while !app.should_quit {
+        if app.dirty && Instant::now() >= next_frame {
+            terminal.draw(|f| ui::render::draw(f, app))?;
             app.dirty = false;
-            if let Some(b64) = app.pending_osc52.take() {
-                emit_osc52(&b64);
-            }
+            next_frame = Instant::now() + FRAME_INTERVAL;
         }
-        if app.should_quit {
-            break;
+        if let Some(b64) = app.pending_osc52.take() {
+            emit_osc52(&b64);
         }
         if let Some(ext) = app.pending_external.take() {
             drop(events);
@@ -162,9 +209,23 @@ async fn run_app(
         }
 
         tokio::select! {
-            biased;
-            Some(ev) = acp_rx.recv() => app.handle_acp(ev),
-            Some(msg) = msg_rx.recv() => app.handle_msg(msg),
+            Some(ev) = acp_rx.recv() => {
+                app.handle_agent_event(ev);
+                // Take in bursts of streamed chunks before the next frame.
+                for _ in 0..512 {
+                    match acp_rx.try_recv() {
+                        Ok(ev) => app.handle_agent_event(ev),
+                        Err(_) => break,
+                    }
+                }
+            }
+            Some(msg) = msg_rx.recv() => {
+                // Events the agent sent before a response must be applied before that response.
+                while let Ok(ev) = acp_rx.try_recv() {
+                    app.handle_agent_event(ev);
+                }
+                app.handle_msg(msg);
+            }
             maybe = events.next() => match maybe {
                 Some(Ok(Event::Key(k))) => app.handle_key(k),
                 Some(Ok(Event::Paste(s))) => app.handle_paste(s),
@@ -174,25 +235,11 @@ async fn run_app(
                 Some(Err(_)) | None => break,
             },
             _ = tick.tick() => app.tick(),
-        }
-
-        // Drain bursts (streamed chunks) before the next frame.
-        for _ in 0..512 {
-            let mut progressed = false;
-            if let Ok(ev) = acp_rx.try_recv() {
-                app.handle_acp(ev);
-                progressed = true;
-            }
-            if let Ok(msg) = msg_rx.try_recv() {
-                app.handle_msg(msg);
-                progressed = true;
-            }
-            if !progressed {
-                break;
-            }
+            _ = tokio::time::sleep_until(next_frame.into()), if app.dirty => {}
+            _ = &mut shutdown => break,
         }
     }
-    Ok(app)
+    Ok(())
 }
 
 #[tokio::main]
@@ -246,11 +293,10 @@ async fn main() -> Result<()> {
                 .into_owned()
         })
         .collect();
-    let cli_mode = if cli.yolo {
-        Some("yolo".to_string())
-    } else {
-        cli.mode.clone()
-    };
+    let cli_mode = cli
+        .mode
+        .clone()
+        .or_else(|| cli.yolo.then(|| "yolo".to_string()));
     if !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
         bail!("acp-tui needs an interactive terminal");
     }
@@ -287,34 +333,39 @@ async fn main() -> Result<()> {
     app.connect(Some(initial_action));
 
     let keyboard_enhanced = supports_keyboard_enhancement().unwrap_or(false);
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        leave_tui(keyboard_enhanced);
-        default_hook(info);
-    }));
+    install_panic_hook(keyboard_enhanced);
 
-    enter_tui(keyboard_enhanced)?;
-    let terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
-    let result = run_app(terminal, app, keyboard_enhanced, acp_rx, msg_rx).await;
+    let result = async {
+        enter_tui(keyboard_enhanced)?;
+        let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
+        run_app(&mut terminal, &mut app, keyboard_enhanced, acp_rx, msg_rx).await
+    }
+    .await;
     leave_tui(keyboard_enhanced);
 
-    let app = result?;
     if let Some(client) = app.client.clone() {
         if app.busy
             && let Some(sid) = &app.session_id
         {
             let _ = client.cancel(sid);
         }
-        let _ = tokio::time::timeout(Duration::from_secs(3), client.shutdown()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(4), client.shutdown()).await;
     }
+    if let Ok(panics) = TASK_PANICS.lock() {
+        for p in panics.iter() {
+            let _ = writeln!(std::io::stderr(), "background task panicked: {p}");
+        }
+    }
+    result?;
     if let Some(sid) = &app.session_id
         && app.session_has_prompt
     {
-        println!(
+        // The terminal may be gone (SIGHUP), and `println!` would panic then.
+        let _ = writeln!(
+            std::io::stdout(),
             "Session {sid}\nResume with: acp-tui --agent {} --session {sid}",
             app.profile.id
         );
     }
-    let _ = base64::engine::general_purpose::STANDARD.encode("");
     Ok(())
 }

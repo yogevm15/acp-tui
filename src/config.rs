@@ -40,7 +40,8 @@ pub struct ResolvedAgentProfile {
     pub args: Vec<String>,
     pub env: HashMap<String, String>,
     pub available: bool,
-    pub default_options_json: Option<Value>,
+    /// Session config option values to start with, including `mode` and `model`.
+    pub default_config_options: serde_json::Map<String, Value>,
     pub mcp_servers: Vec<McpServer>,
 }
 
@@ -177,22 +178,17 @@ fn parse_mcp_server(v: &Value) -> Option<McpServer> {
     })
 }
 
-fn default_options_meta(entry: &AgentServerEntry) -> Option<Value> {
-    let mut defaults = entry.default_config_options.clone();
-    if let Some(m) = &entry.default_mode {
-        defaults.entry("mode").or_insert(Value::String(m.clone()));
+fn default_config_options(entry: &mut AgentServerEntry) -> serde_json::Map<String, Value> {
+    let mut defaults = std::mem::take(&mut entry.default_config_options);
+    for (key, value) in [
+        ("mode", entry.default_mode.take()),
+        ("model", entry.default_model.take()),
+    ] {
+        if let Some(value) = value {
+            defaults.entry(key).or_insert(Value::String(value));
+        }
     }
-    if let Some(m) = &entry.default_model {
-        defaults.entry("model").or_insert(Value::String(m.clone()));
-    }
-    if defaults.is_empty() {
-        return None;
-    }
-    let defaults = Value::Object(defaults);
-    Some(serde_json::json!({
-        "default_config_options": defaults,
-        "defaultConfigOptions": defaults,
-    }))
+    defaults
 }
 
 /// Loads the agents from the first `acp.json` that exists. Returns the path that was used.
@@ -221,19 +217,20 @@ pub fn load_agents(explicit: Option<&Path>) -> Result<(PathBuf, Vec<ResolvedAgen
         .collect();
     let mut agents = Vec::new();
     for (name, value) in &parsed.agent_servers {
-        let entry: AgentServerEntry = serde_json::from_value(value.clone()).with_context(|| {
-            format!(
-                "Invalid agent_servers entry \"{name}\" in {}",
-                path.display()
-            )
-        })?;
+        let mut entry: AgentServerEntry =
+            serde_json::from_value(value.clone()).with_context(|| {
+                format!(
+                    "Invalid agent_servers entry \"{name}\" in {}",
+                    path.display()
+                )
+            })?;
         let command = expand_tilde(&entry.command).to_string_lossy().into_owned();
         let mut mcp = global_mcp.clone();
         mcp.extend(entry.mcp_servers.iter().filter_map(parse_mcp_server));
         agents.push(ResolvedAgentProfile {
             id: name.clone(),
             available: find_binary_in_path(&command).is_some(),
-            default_options_json: default_options_meta(&entry),
+            default_config_options: default_config_options(&mut entry),
             args: entry
                 .args
                 .iter()
@@ -302,7 +299,10 @@ pub struct AppStateStore {
 
 impl AppStateStore {
     pub fn new() -> Self {
-        let base_dir = data_dir();
+        Self::at(data_dir())
+    }
+
+    pub fn at(base_dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&base_dir);
         Self { base_dir }
     }

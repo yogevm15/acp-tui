@@ -16,10 +16,11 @@ mod rewind;
 pub mod session;
 mod updates;
 
+use options::SettingChange;
 pub use session::{SessionAction, SessionOpened, SessionOverrides};
 
 use crate::acp::client::{
-    AcpClientHandle, AcpEvent, PendingElicitation, PendingPermission, RpcLogEntry,
+    AcpClientHandle, AcpEvent, AgentEvent, PendingElicitation, PendingPermission, RpcLogEntry,
 };
 use crate::acp::fs_handler::normalize_fs_path;
 use crate::acp::terminal_mgr::TerminalSnapshot;
@@ -58,7 +59,11 @@ pub const LOCAL_COMMANDS: &[(&str, &str, Option<&str>)] = &[
     ("agent", "Switch the ACP agent", Some("[agent-id]")),
     ("model", "Choose the model", Some("[model]")),
     ("mode", "Choose the session mode", Some("[mode]")),
-    ("thinking", "Choose the thinking / reasoning level", None),
+    (
+        "thinking",
+        "Choose the thinking / reasoning level",
+        Some("[level]"),
+    ),
     ("config", "Show all session config options", None),
     ("theme", "Change the color theme", Some("[name]")),
     ("export", "Export the conversation to Markdown", None),
@@ -74,34 +79,43 @@ pub const LOCAL_COMMANDS: &[(&str, &str, Option<&str>)] = &[
     ("exit", "Exit ACP TUI", None),
 ];
 
+/// Results of background tasks.
 pub enum AppMsg {
     Connected {
         instance: u64,
         client: AcpClientHandle,
-        init: InitializeResponse,
+        init: Box<InitializeResponse>,
     },
     ConnectFailed {
         instance: u64,
         error: String,
     },
-    SessionOpened(SessionOpened),
+    AuthDone {
+        instance: u64,
+        result: Result<(), RpcError>,
+    },
+    /// A message that is dropped when another session was opened in the meantime.
+    Scoped {
+        epoch: u64,
+        msg: Box<AppMsg>,
+    },
+    SessionOpened(Box<SessionOpened>),
     SessionOpenFailed {
         action: SessionAction,
         error: RpcError,
     },
-    PromptDone {
-        session_id: String,
-        result: Result<PromptResponse, RpcError>,
-    },
+    PromptDone(Result<PromptResponse, RpcError>),
     SteerResult {
         text: String,
         attachments: Vec<String>,
         result: Result<Value, RpcError>,
     },
+    SettingChanged(SettingChange),
     SessionsListed(Vec<SessionInfo>),
-    SessionDeleted(String),
-    ConfigOptions(Vec<SessionConfigOption>),
-    AuthDone(Result<(), RpcError>),
+    SessionDeleted {
+        agent_id: String,
+        session_id: String,
+    },
     FileIndex(Vec<String>),
     Info(String),
     Error(String),
@@ -123,9 +137,16 @@ pub struct App {
     pub initial_prompt: Option<String>,
 
     pub client: Option<AcpClientHandle>,
+    /// The agent that was started last, until it answered `initialize`.
+    starting_client: Option<AcpClientHandle>,
     pub init: Option<InitializeResponse>,
     pub status: ConnectionStatus,
     pub connect_generation: u64,
+    /// Changes whenever another session is opened, to recognize late results for the old one.
+    session_epoch: u64,
+    /// Connection for which skipped MCP servers were reported.
+    mcp_notice_generation: u64,
+    settings_in_flight: usize,
 
     pub session_id: Option<String>,
     pub session_title: Option<String>,
@@ -167,6 +188,8 @@ pub struct App {
     pub cancel_requested: bool,
     pub auth_retry_prompt: Option<String>,
     pub pending_rewind_context: Option<String>,
+    /// The rewind context that went out with the running prompt.
+    sent_rewind_context: Option<String>,
     pub pending_session_overrides: Option<SessionOverrides>,
     pub queued: VecDeque<String>,
     pub steering_unsupported: bool,
@@ -202,7 +225,7 @@ pub struct App {
     pub spinner_frame: usize,
     pub dirty: bool,
 
-    pub acp_tx: UnboundedSender<AcpEvent>,
+    pub acp_tx: UnboundedSender<AgentEvent>,
     pub msg_tx: UnboundedSender<AppMsg>,
 }
 
@@ -219,7 +242,7 @@ pub struct AppInit {
     pub cli_model: Option<String>,
     pub initial_prompt: Option<String>,
     pub auto_approve: bool,
-    pub acp_tx: UnboundedSender<AcpEvent>,
+    pub acp_tx: UnboundedSender<AgentEvent>,
     pub msg_tx: UnboundedSender<AppMsg>,
 }
 
@@ -243,9 +266,13 @@ impl App {
             cli_model: init.cli_model,
             initial_prompt: init.initial_prompt,
             client: None,
+            starting_client: None,
             init: None,
             status: ConnectionStatus::Connecting,
             connect_generation: 0,
+            session_epoch: 0,
+            mcp_notice_generation: 0,
+            settings_in_flight: 0,
             session_id: None,
             session_title: None,
             opening: false,
@@ -283,6 +310,7 @@ impl App {
             cancel_requested: false,
             auth_retry_prompt: None,
             pending_rewind_context: None,
+            sent_rewind_context: None,
             pending_session_overrides: None,
             queued: VecDeque::new(),
             steering_unsupported: false,
@@ -480,8 +508,13 @@ impl App {
             self.file_changes.clear();
             self.file_undo_log.clear();
         }
+        self.end_turn("cancelled");
         self.pending_tool_snapshots.clear();
         self.pending_rewind_context = None;
+        self.sent_rewind_context = None;
+        self.auth_retry_prompt = None;
+        self.opening = false;
+        self.settings_in_flight = 0;
         self.pending_session_overrides = None;
         self.session_id = None;
         self.session_title = None;
@@ -492,14 +525,11 @@ impl App {
         self.plan_markdown = None;
         self.subagents.clear();
         self.usage = SessionUsageState::default();
-        self.busy = false;
-        self.turn_started = None;
         self.last_turn_duration = None;
         self.turn_gen = TurnGenTracker::default();
         self.last_turn_tps = None;
         self.pending_updates.clear();
         self.session_has_prompt = false;
-        self.cancel_all_interactions();
     }
 
     pub fn toggle_auto_approve(&mut self) {

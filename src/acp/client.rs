@@ -1,20 +1,21 @@
 use crate::acp::fs_handler::{FileWriteRecord, handle_read_text_file, handle_write_text_file};
+use crate::acp::process;
 use crate::acp::terminal_mgr::{TerminalManager, TerminalSnapshot};
 use crate::acp::types::*;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use chrono::Local;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::process::{Child, ChildStdout, Command};
+use tokio::sync::{mpsc, oneshot};
 
 #[derive(Debug, Clone)]
 pub enum RpcDirection {
@@ -43,6 +44,14 @@ pub struct PendingElicitation {
     pub responder: oneshot::Sender<CreateElicitationResponse>,
 }
 
+/// An event together with the connection it came from. A connection that was replaced can still
+/// deliver events for a while, and the app has to be able to tell those apart.
+#[derive(Debug)]
+pub struct AgentEvent {
+    pub instance: u64,
+    pub event: AcpEvent,
+}
+
 #[derive(Debug)]
 pub enum AcpEvent {
     SessionUpdate(SessionNotification),
@@ -54,12 +63,12 @@ pub enum AcpEvent {
     ExtNotification { method: String, params: Value },
     RpcLog(RpcLogEntry),
     StderrLine(String),
-    Disconnected { instance: u64, reason: String },
+    Disconnected { reason: String },
 }
 
 #[derive(Debug, Clone)]
 pub struct AgentSpawnSpec {
-    /// Connection generation, echoed in `Disconnected` so stale connections can be ignored.
+    /// Connection generation, echoed in every [`AgentEvent`].
     pub instance: u64,
     pub label: String,
     pub command: String,
@@ -73,45 +82,85 @@ pub struct AcpClientHandle {
     inner: Arc<AcpClientInner>,
 }
 
+type PendingMap = HashMap<RequestId, oneshot::Sender<Result<Value, RpcError>>>;
+
 struct AcpClientInner {
     spec: AgentSpawnSpec,
     stdin_tx: mpsc::UnboundedSender<String>,
-    pending: Mutex<HashMap<RequestId, oneshot::Sender<Result<Value, RpcError>>>>,
+    /// Requests waiting for a response; `None` once the agent closed the connection.
+    pending: Mutex<Option<PendingMap>>,
     next_id: AtomicI64,
     terminal_mgr: TerminalManager,
     child: Mutex<Option<Child>>,
-    event_tx: mpsc::UnboundedSender<AcpEvent>,
+    events: EventSender,
 }
 
-fn now_hms() -> String {
-    Local::now().format("%H:%M:%S%.3f").to_string()
+/// Sends events tagged with their connection.
+#[derive(Clone)]
+struct EventSender {
+    instance: u64,
+    tx: mpsc::UnboundedSender<AgentEvent>,
 }
 
-fn truncate_log_payload(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_string()
-    } else {
-        let head: String = s.chars().take(max_chars).collect();
-        format!("{head}… ({} bytes)", s.len())
+impl EventSender {
+    fn send(&self, event: AcpEvent) {
+        let _ = self.tx.send(AgentEvent {
+            instance: self.instance,
+            event,
+        });
+    }
+
+    fn log(&self, direction: RpcDirection, summary: impl Into<String>, payload: &str) {
+        self.send(AcpEvent::RpcLog(RpcLogEntry {
+            timestamp: Local::now().format("%H:%M:%S%.3f").to_string(),
+            direction,
+            summary: summary.into(),
+            payload: truncate_log_payload(payload, MAX_LOG_PAYLOAD_CHARS),
+        }));
     }
 }
 
+impl AcpClientInner {
+    fn pending(&self) -> std::sync::MutexGuard<'_, Option<PendingMap>> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+const MAX_LOG_PAYLOAD_CHARS: usize = 600;
+
+fn truncate_log_payload(s: &str, max_chars: usize) -> String {
+    match s.char_indices().nth(max_chars) {
+        None => s.to_string(),
+        Some((cut, _)) => format!("{}… ({} bytes)", &s[..cut], s.len()),
+    }
+}
+
+/// Decodes the params of an agent request.
+fn decode<T: DeserializeOwned>(method: &str, params: Value) -> Result<T, RpcError> {
+    serde_json::from_value(params)
+        .map_err(|e| RpcError::invalid_params(format!("Invalid {method}: {e}")))
+}
+
+fn closed_error() -> RpcError {
+    RpcError::internal_error("The connection to the agent is closed")
+}
+
+fn encode<T: Serialize>(value: T) -> Result<Value, RpcError> {
+    serde_json::to_value(value).map_err(|e| RpcError::internal_error(e.to_string()))
+}
+
 impl AcpClientHandle {
-    pub async fn spawn(
-        spec: AgentSpawnSpec,
-        event_tx: mpsc::UnboundedSender<AcpEvent>,
-    ) -> Result<Self> {
+    /// Starts the agent process and the tasks that speak newline-delimited JSON-RPC with it.
+    pub fn spawn(spec: AgentSpawnSpec, tx: mpsc::UnboundedSender<AgentEvent>) -> Result<Self> {
         let mut cmd = Command::new(&spec.command);
         cmd.args(&spec.args)
+            .envs(&spec.env)
             .current_dir(&spec.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-
-        for (k, v) in &spec.env {
-            cmd.env(k, v);
-        }
+        process::isolate_group(&mut cmd);
 
         let mut child = cmd.spawn().with_context(|| {
             format!(
@@ -121,509 +170,339 @@ impl AcpClientHandle {
                 spec.args.join(" ")
             )
         })?;
+        let mut stdin = child.stdin.take().context("Failed to open agent stdin")?;
+        let stdout = child.stdout.take().context("Failed to open agent stdout")?;
+        let stderr = child.stderr.take().context("Failed to open agent stderr")?;
 
-        let mut child_stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| anyhow!("Failed to capture agent stdin"))?;
-        let child_stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow!("Failed to capture agent stdout"))?;
-        let child_stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| anyhow!("Failed to capture agent stderr"))?;
-
+        let events = EventSender {
+            instance: spec.instance,
+            tx,
+        };
         let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
-        let (term_snap_tx, mut term_snap_rx) = mpsc::unbounded_channel::<TerminalSnapshot>();
+        let (term_tx, mut term_rx) = mpsc::unbounded_channel::<TerminalSnapshot>();
+        let inner = Arc::new(AcpClientInner {
+            stdin_tx,
+            pending: Mutex::new(Some(HashMap::new())),
+            next_id: AtomicI64::new(1),
+            terminal_mgr: TerminalManager::new(spec.cwd.clone(), term_tx),
+            child: Mutex::new(Some(child)),
+            events: events.clone(),
+            spec,
+        });
 
-        let event_tx_term = event_tx.clone();
+        let term_events = events.clone();
         tokio::spawn(async move {
-            while let Some(snap) = term_snap_rx.recv().await {
-                let _ = event_tx_term.send(AcpEvent::TerminalUpdated(snap));
+            while let Some(snap) = term_rx.recv().await {
+                term_events.send(AcpEvent::TerminalUpdated(snap));
             }
         });
 
-        let terminal_mgr = TerminalManager::new(spec.cwd.clone(), term_snap_tx);
-
-        let inner = Arc::new(AcpClientInner {
-            spec: spec.clone(),
-            stdin_tx,
-            pending: Mutex::new(HashMap::new()),
-            next_id: AtomicI64::new(1),
-            terminal_mgr,
-            child: Mutex::new(Some(child)),
-            event_tx: event_tx.clone(),
-        });
-
-        // Writer task (NDJSON to agent stdin)
         tokio::spawn(async move {
             while let Some(mut line) = stdin_rx.recv().await {
-                if !line.ends_with('\n') {
-                    line.push('\n');
-                }
-                if child_stdin.write_all(line.as_bytes()).await.is_err() {
-                    break;
-                }
-                if child_stdin.flush().await.is_err() {
+                line.push('\n');
+                if stdin.write_all(line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
                     break;
                 }
             }
         });
 
-        // Stderr reader task
-        let event_tx_err = event_tx.clone();
         tokio::spawn(async move {
-            let mut reader = BufReader::new(child_stderr);
-            let mut buf = Vec::with_capacity(4096);
-            loop {
+            let mut reader = BufReader::new(stderr);
+            let mut buf = Vec::new();
+            while let Ok(1..) = reader.read_until(b'\n', &mut buf).await {
+                let line = String::from_utf8_lossy(&buf).trim_end().to_string();
                 buf.clear();
-                match reader.read_until(b'\n', &mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let line = String::from_utf8_lossy(&buf).trim_end().to_string();
-                        if !line.is_empty() {
-                            let _ = event_tx_err.send(AcpEvent::RpcLog(RpcLogEntry {
-                                timestamp: now_hms(),
-                                direction: RpcDirection::Stderr,
-                                summary: "stderr".to_string(),
-                                payload: truncate_log_payload(&line, 600),
-                            }));
-                            let _ = event_tx_err.send(AcpEvent::StderrLine(line));
-                        }
-                    }
+                if !line.is_empty() {
+                    events.log(RpcDirection::Stderr, "stderr", &line);
+                    events.send(AcpEvent::StderrLine(line));
                 }
             }
         });
 
-        // Stdout NDJSON reader & dispatcher task
-        let inner_reader = inner.clone();
-        tokio::spawn(async move {
-            let mut reader = BufReader::with_capacity(64 * 1024, child_stdout);
-            let mut buf = Vec::with_capacity(64 * 1024);
-            let disconnect_reason = loop {
-                buf.clear();
-                match reader.read_until(b'\n', &mut buf).await {
-                    Ok(0) => break "Agent closed stdout".to_string(),
-                    Err(e) => break format!("Agent stdout read error: {e}"),
-                    Ok(_) => {
-                        let raw_line = String::from_utf8_lossy(&buf);
-                        let trimmed = raw_line.trim();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        match serde_json::from_str::<Value>(trimmed) {
-                            Ok(Value::Array(batch)) => {
-                                for item in batch {
-                                    Self::dispatch_incoming(inner_reader.clone(), item).await;
-                                }
-                            }
-                            Ok(msg) => {
-                                Self::dispatch_incoming(inner_reader.clone(), msg).await;
-                            }
-                            Err(_) => {
-                                let _ = inner_reader.event_tx.send(AcpEvent::RpcLog(RpcLogEntry {
-                                    timestamp: now_hms(),
-                                    direction: RpcDirection::Stderr,
-                                    summary: "non-json stdout".to_string(),
-                                    payload: truncate_log_payload(trimmed, 400),
-                                }));
-                            }
-                        }
-                    }
-                }
-            };
-
-            // Fail any in-flight requests cleanly
-            let pending_map = {
-                let mut guard = inner_reader.pending.lock().await;
-                std::mem::take(&mut *guard)
-            };
-            for (_, tx) in pending_map {
-                let _ = tx.send(Err(RpcError::internal_error(disconnect_reason.clone())));
-            }
-            let _ = inner_reader.event_tx.send(AcpEvent::Disconnected {
-                instance: inner_reader.spec.instance,
-                reason: disconnect_reason,
-            });
-        });
-
+        tokio::spawn(Self::read_messages(inner.clone(), stdout));
         Ok(Self { inner })
     }
 
-    async fn dispatch_incoming(inner: Arc<AcpClientInner>, msg: Value) {
-        let has_id = msg.get("id").is_some();
-        let method = msg.get("method").and_then(|m| m.as_str()).map(String::from);
+    async fn read_messages(inner: Arc<AcpClientInner>, stdout: ChildStdout) {
+        let mut reader = BufReader::with_capacity(64 * 1024, stdout);
+        let mut buf = Vec::new();
+        let reason = loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf).await {
+                Ok(0) => break "Agent closed stdout".to_string(),
+                Err(e) => break format!("Agent stdout read error: {e}"),
+                Ok(_) => {}
+            }
+            let text = String::from_utf8_lossy(&buf);
+            let line = text.trim();
+            if line.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<Value>(line) {
+                Ok(Value::Array(batch)) => {
+                    for item in batch {
+                        Self::dispatch_incoming(&inner, item);
+                    }
+                }
+                Ok(msg) => Self::dispatch_incoming(&inner, msg),
+                Err(_) => inner
+                    .events
+                    .log(RpcDirection::Stderr, "non-json stdout", line),
+            }
+        };
 
-        match (has_id, method) {
-            // 1. Response to an outgoing client->agent request
-            (true, None) => {
-                let id = msg
-                    .get("id")
-                    .cloned()
-                    .and_then(|v| serde_json::from_value::<RequestId>(v).ok())
-                    .unwrap_or(RequestId::Null);
+        // Taking the map also makes every later request fail right away.
+        let waiting = inner.pending().take().unwrap_or_default();
+        for tx in waiting.into_values() {
+            let _ = tx.send(Err(RpcError::internal_error(reason.clone())));
+        }
+        inner.events.send(AcpEvent::Disconnected { reason });
+    }
 
-                let summary = if msg.get("error").is_some() {
-                    format!("resp #{id} (error)")
-                } else {
-                    format!("resp #{id} (ok)")
-                };
-                let _ = inner.event_tx.send(AcpEvent::RpcLog(RpcLogEntry {
-                    timestamp: now_hms(),
-                    direction: RpcDirection::Incoming,
-                    summary,
-                    payload: truncate_log_payload(&msg.to_string(), 600),
-                }));
+    fn dispatch_incoming(inner: &Arc<AcpClientInner>, mut msg: Value) {
+        let mut take = |key: &str| msg.get_mut(key).map(Value::take);
+        let id = take("id").map(|v| serde_json::from_value(v).unwrap_or(RequestId::Null));
+        let method = take("method").and_then(|m| match m {
+            Value::String(s) => Some(s),
+            _ => None,
+        });
 
-                let waiter = inner.pending.lock().await.remove(&id);
+        match (id, method) {
+            (Some(id), None) => {
+                let error = take("error").filter(|e| !e.is_null());
+                let result = take("result").unwrap_or(Value::Null);
+                inner.events.log(
+                    RpcDirection::Incoming,
+                    format!(
+                        "resp #{id} ({})",
+                        if error.is_some() { "error" } else { "ok" }
+                    ),
+                    &error.as_ref().unwrap_or(&result).to_string(),
+                );
+                let waiter = inner.pending().as_mut().and_then(|p| p.remove(&id));
                 if let Some(tx) = waiter {
-                    if let Some(err_val) = msg.get("error").cloned() {
-                        let err =
-                            serde_json::from_value::<RpcError>(err_val).unwrap_or_else(|_| {
-                                RpcError::internal_error("Malformed JSON-RPC error response")
-                            });
-                        let _ = tx.send(Err(err));
-                    } else {
-                        let result = msg.get("result").cloned().unwrap_or(Value::Null);
-                        let _ = tx.send(Ok(result));
-                    }
+                    let _ = tx.send(match error {
+                        Some(e) => Err(serde_json::from_value(e).unwrap_or_else(|_| {
+                            RpcError::internal_error("Malformed JSON-RPC error response")
+                        })),
+                        None => Ok(result),
+                    });
                 }
             }
-
-            // 2. Notification from agent->client (no id, has method)
-            (false, Some(method)) => {
-                let params = msg.get("params").cloned().unwrap_or(Value::Null);
-                let sub = params
-                    .get("update")
-                    .and_then(|u| u.get("sessionUpdate"))
-                    .and_then(|s| s.as_str())
-                    .map(|s| format!("{method} ({s})"))
-                    .unwrap_or_else(|| method.clone());
-
-                let _ = inner.event_tx.send(AcpEvent::RpcLog(RpcLogEntry {
-                    timestamp: now_hms(),
-                    direction: RpcDirection::Incoming,
-                    summary: sub,
-                    payload: truncate_log_payload(&params.to_string(), 600),
-                }));
-
-                match method.as_str() {
-                    "session/update" => {
-                        if let Ok(raw) = serde_json::from_value::<RawSessionNotification>(params) {
-                            let _ = inner
-                                .event_tx
-                                .send(AcpEvent::SessionUpdate(raw.into_typed()));
-                        }
-                    }
-                    "elicitation/complete" => {
-                        let elicitation_id = params
-                            .get("elicitationId")
-                            .and_then(|e| e.as_str())
-                            .unwrap_or_default()
-                            .to_string();
-                        let _ = inner
-                            .event_tx
-                            .send(AcpEvent::ElicitationComplete { elicitation_id });
-                    }
-                    _ => {
-                        let _ = inner
-                            .event_tx
-                            .send(AcpEvent::ExtNotification { method, params });
-                    }
-                }
+            (None, Some(method)) => {
+                let params = take("params").unwrap_or(Value::Null);
+                Self::handle_notification(inner, method, params);
             }
-
-            // 3. Incoming request from agent->client (has id AND method)
-            // Spawned onto its own task so long-running handlers (`request_permission`, `wait_for_exit`)
-            // never block subsequent `session/update` notifications or other requests!
-            (true, Some(method)) => {
-                let id = msg
-                    .get("id")
-                    .cloned()
-                    .and_then(|v| serde_json::from_value::<RequestId>(v).ok())
-                    .unwrap_or(RequestId::Null);
-                let params = msg
-                    .get("params")
-                    .cloned()
-                    .unwrap_or(Value::Object(Default::default()));
-
-                let _ = inner.event_tx.send(AcpEvent::RpcLog(RpcLogEntry {
-                    timestamp: now_hms(),
-                    direction: RpcDirection::Incoming,
-                    summary: format!("req #{id} {method}"),
-                    payload: truncate_log_payload(&params.to_string(), 600),
-                }));
-
+            (Some(id), Some(method)) => {
+                let params = take("params").unwrap_or_else(|| json!({}));
+                inner.events.log(
+                    RpcDirection::Incoming,
+                    format!("req #{id} {method}"),
+                    &params.to_string(),
+                );
+                // On its own task: `request_permission` or `wait_for_exit` can take minutes and
+                // must not hold up the updates that follow.
+                let inner = inner.clone();
                 tokio::spawn(async move {
                     let result = Self::handle_agent_request(&inner, &method, params).await;
                     Self::send_response(&inner, id, result);
                 });
             }
-
-            (false, None) => {}
+            (None, None) => {}
         }
     }
 
+    fn handle_notification(inner: &AcpClientInner, method: String, params: Value) {
+        let summary = match params.pointer("/update/sessionUpdate") {
+            Some(Value::String(kind)) => format!("{method} ({kind})"),
+            _ => method.clone(),
+        };
+        inner
+            .events
+            .log(RpcDirection::Incoming, summary, &params.to_string());
+
+        inner.events.send(match method.as_str() {
+            "session/update" => match serde_json::from_value::<RawSessionNotification>(params) {
+                Ok(raw) => AcpEvent::SessionUpdate(raw.into_typed()),
+                Err(e) => {
+                    inner.events.log(
+                        RpcDirection::Stderr,
+                        "invalid session/update",
+                        &e.to_string(),
+                    );
+                    return;
+                }
+            },
+            "elicitation/complete" => AcpEvent::ElicitationComplete {
+                elicitation_id: params
+                    .get("elicitationId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            },
+            _ => AcpEvent::ExtNotification { method, params },
+        });
+    }
+
     async fn handle_agent_request(
-        inner: &Arc<AcpClientInner>,
+        inner: &AcpClientInner,
         method: &str,
         params: Value,
     ) -> Result<Value, RpcError> {
+        let terminals = &inner.terminal_mgr;
         match method {
             "fs/read_text_file" => {
-                let req: ReadTextFileRequest = serde_json::from_value(params).map_err(|e| {
-                    RpcError::invalid_params(format!("Invalid fs/read_text_file: {e}"))
-                })?;
-                let resp = handle_read_text_file(req, &inner.spec.cwd).await?;
-                serde_json::to_value(resp).map_err(|e| RpcError::internal_error(e.to_string()))
+                let req = decode(method, params)?;
+                encode(handle_read_text_file(req, &inner.spec.cwd).await?)
             }
-
             "fs/write_text_file" => {
-                let req: WriteTextFileRequest = serde_json::from_value(params).map_err(|e| {
-                    RpcError::invalid_params(format!("Invalid fs/write_text_file: {e}"))
-                })?;
+                let req = decode(method, params)?;
                 let (resp, record) = handle_write_text_file(req, &inner.spec.cwd).await?;
-                let _ = inner.event_tx.send(AcpEvent::FileWritten(record));
-                serde_json::to_value(resp).map_err(|e| RpcError::internal_error(e.to_string()))
+                inner.events.send(AcpEvent::FileWritten(record));
+                encode(resp)
             }
-
-            "terminal/create" => {
-                let req: CreateTerminalRequest = serde_json::from_value(params).map_err(|e| {
-                    RpcError::invalid_params(format!("Invalid terminal/create: {e}"))
-                })?;
-                let resp = inner.terminal_mgr.create(req).await?;
-                serde_json::to_value(resp).map_err(|e| RpcError::internal_error(e.to_string()))
-            }
-
-            "terminal/output" => {
-                let req: TerminalIdRequest = serde_json::from_value(params).map_err(|e| {
-                    RpcError::invalid_params(format!("Invalid terminal/output: {e}"))
-                })?;
-                let resp = inner.terminal_mgr.output(req).await?;
-                serde_json::to_value(resp).map_err(|e| RpcError::internal_error(e.to_string()))
-            }
-
+            "terminal/create" => encode(terminals.create(decode(method, params)?)?),
+            "terminal/output" => encode(terminals.output(&decode(method, params)?)?),
             "terminal/wait_for_exit" => {
-                let req: TerminalIdRequest = serde_json::from_value(params).map_err(|e| {
-                    RpcError::invalid_params(format!("Invalid terminal/wait_for_exit: {e}"))
-                })?;
-                let resp = inner.terminal_mgr.wait_for_exit(req).await?;
-                serde_json::to_value(resp).map_err(|e| RpcError::internal_error(e.to_string()))
+                encode(terminals.wait_for_exit(&decode(method, params)?).await?)
             }
-
-            "terminal/kill" => {
-                let req: TerminalIdRequest = serde_json::from_value(params)
-                    .map_err(|e| RpcError::invalid_params(format!("Invalid terminal/kill: {e}")))?;
-                inner.terminal_mgr.kill(req).await
-            }
-
-            "terminal/release" => {
-                let req: TerminalIdRequest = serde_json::from_value(params).map_err(|e| {
-                    RpcError::invalid_params(format!("Invalid terminal/release: {e}"))
-                })?;
-                inner.terminal_mgr.release(req).await
-            }
-
+            "terminal/kill" => terminals.kill(&decode(method, params)?),
+            "terminal/release" => terminals.release(&decode(method, params)?),
             "session/request_permission" => {
-                let req: RequestPermissionRequest =
-                    serde_json::from_value(params).map_err(|e| {
-                        RpcError::invalid_params(format!("Invalid session/request_permission: {e}"))
-                    })?;
-                let (tx, rx) = oneshot::channel();
-                let _ = inner
-                    .event_tx
+                let request = decode(method, params)?;
+                let (responder, rx) = oneshot::channel();
+                inner
+                    .events
                     .send(AcpEvent::PermissionRequest(PendingPermission {
-                        request: req,
-                        responder: tx,
+                        request,
+                        responder,
                     }));
-                let resp = rx.await.unwrap_or(RequestPermissionResponse {
+                encode(rx.await.unwrap_or(RequestPermissionResponse {
                     outcome: RequestPermissionOutcome::Cancelled,
-                });
-                serde_json::to_value(resp).map_err(|e| RpcError::internal_error(e.to_string()))
-            }
-
-            "elicitation/create" => {
-                let req: CreateElicitationRequest =
-                    serde_json::from_value(params).map_err(|e| {
-                        RpcError::invalid_params(format!("Invalid elicitation/create: {e}"))
-                    })?;
-                let (tx, rx) = oneshot::channel();
-                let _ = inner
-                    .event_tx
-                    .send(AcpEvent::ElicitationRequest(PendingElicitation {
-                        request: req,
-                        responder: tx,
-                    }));
-                let resp = rx.await.unwrap_or(CreateElicitationResponse {
-                    action: "cancel".to_string(),
-                    content: None,
-                });
-                serde_json::to_value(resp).map_err(|e| RpcError::internal_error(e.to_string()))
-            }
-
-            // Cursor native ACP extension fallback (`cursor/ask_question`) mapped to elicitation!
-            "cursor/ask_question" => {
-                let question = params
-                    .get("question")
-                    .or_else(|| params.get("message"))
-                    .and_then(|q| q.as_str())
-                    .unwrap_or("Agent requested input")
-                    .to_string();
-                let mut props = HashMap::new();
-                props.insert(
-                    "answer".to_string(),
-                    serde_json::json!({
-                        "type": "string",
-                        "title": "Answer"
-                    }),
-                );
-                let req = CreateElicitationRequest {
-                    mode: "form".to_string(),
-                    message: question,
-                    session_id: params
-                        .get("sessionId")
-                        .and_then(|s| s.as_str())
-                        .map(String::from),
-                    tool_call_id: None,
-                    elicitation_id: None,
-                    url: None,
-                    schema: Some(ElicitationSchema {
-                        title: Some("Question".to_string()),
-                        description: None,
-                        properties: props,
-                        required: vec!["answer".to_string()],
-                    }),
-                };
-                let (tx, rx) = oneshot::channel();
-                let _ = inner
-                    .event_tx
-                    .send(AcpEvent::ElicitationRequest(PendingElicitation {
-                        request: req,
-                        responder: tx,
-                    }));
-                let resp = rx.await.unwrap_or(CreateElicitationResponse {
-                    action: "cancel".to_string(),
-                    content: None,
-                });
-                let answer = resp
-                    .content
-                    .as_ref()
-                    .and_then(|c| c.get("answer"))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                Ok(serde_json::json!({
-                    "action": resp.action,
-                    "answer": answer
                 }))
             }
-
+            "elicitation/create" => encode(Self::elicit(inner, decode(method, params)?).await),
+            "cursor/ask_question" => {
+                let resp = Self::elicit(inner, cursor_question(&params)).await;
+                let answer = resp.content.and_then(|mut c| c.remove("answer"));
+                Ok(json!({ "action": resp.action, "answer": answer }))
+            }
             _ => Err(RpcError::method_not_found(method)),
         }
     }
 
-    fn send_response(inner: &Arc<AcpClientInner>, id: RequestId, result: Result<Value, RpcError>) {
-        let payload = match result {
-            Ok(val) => serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": val,
-            }),
-            Err(err) => serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": err,
-            }),
-        };
-        let serialized = payload.to_string();
-        let _ = inner.event_tx.send(AcpEvent::RpcLog(RpcLogEntry {
-            timestamp: now_hms(),
-            direction: RpcDirection::Outgoing,
-            summary: format!("resp #{id}"),
-            payload: truncate_log_payload(&serialized, 600),
-        }));
-        let _ = inner.stdin_tx.send(serialized);
-    }
-
-    pub async fn request<P: Serialize, R: DeserializeOwned>(
-        &self,
-        method: &str,
-        params: &P,
-    ) -> Result<R, RpcError> {
-        let val = self
-            .request_raw(method, serde_json::to_value(params).unwrap_or(Value::Null))
-            .await?;
-        // Handle `null` or `{}` gracefully for void/empty response types
-        let normalized = if val.is_null() {
-            serde_json::json!({})
-        } else {
-            val
-        };
-        serde_json::from_value::<R>(normalized).map_err(|e| {
-            RpcError::internal_error(format!("Failed to decode {method} response: {e}"))
+    async fn elicit(
+        inner: &AcpClientInner,
+        request: CreateElicitationRequest,
+    ) -> CreateElicitationResponse {
+        let (responder, rx) = oneshot::channel();
+        inner
+            .events
+            .send(AcpEvent::ElicitationRequest(PendingElicitation {
+                request,
+                responder,
+            }));
+        rx.await.unwrap_or(CreateElicitationResponse {
+            action: "cancel".to_string(),
+            content: None,
         })
     }
 
-    pub async fn request_raw(&self, method: &str, params: Value) -> Result<Value, RpcError> {
-        let id = RequestId::Number(self.inner.next_id.fetch_add(1, Ordering::SeqCst));
-        let (tx, rx) = oneshot::channel();
-        self.inner.pending.lock().await.insert(id.clone(), tx);
+    fn send_response(inner: &AcpClientInner, id: RequestId, result: Result<Value, RpcError>) {
+        let payload = match result {
+            Ok(val) => json!({ "jsonrpc": "2.0", "id": id, "result": val }),
+            Err(err) => json!({ "jsonrpc": "2.0", "id": id, "error": err }),
+        }
+        .to_string();
+        inner
+            .events
+            .log(RpcDirection::Outgoing, format!("resp #{id}"), &payload);
+        let _ = inner.stdin_tx.send(payload);
+    }
 
-        let envelope = serde_json::json!({
+    /// Sends a request right away and returns a future for its response.
+    ///
+    /// The request is written before this returns, so requests reach the agent in the order in
+    /// which these methods are called, even if the futures are awaited on different tasks.
+    pub fn request<R: DeserializeOwned>(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> impl Future<Output = Result<R, RpcError>> + Send + use<R> {
+        let response = self.request_raw(method, params);
+        async move {
+            // Agents answer requests without a result type with `null` or `{}`.
+            let val = match response.await? {
+                Value::Null => json!({}),
+                val => val,
+            };
+            serde_json::from_value(val).map_err(|e| {
+                RpcError::internal_error(format!("Failed to decode {method} response: {e}"))
+            })
+        }
+    }
+
+    /// Like [`Self::request`], without decoding the result.
+    pub fn request_raw(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> impl Future<Output = Result<Value, RpcError>> + Send + use<> {
+        let response = self.start_request(method, params);
+        async move { response?.await.unwrap_or_else(|_| Err(closed_error())) }
+    }
+
+    fn start_request(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<oneshot::Receiver<Result<Value, RpcError>>, RpcError> {
+        let id = RequestId::Number(self.inner.next_id.fetch_add(1, Ordering::Relaxed));
+        let (tx, rx) = oneshot::channel();
+        self.inner
+            .pending()
+            .as_mut()
+            .ok_or_else(closed_error)?
+            .insert(id.clone(), tx);
+
+        let payload = json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
             "params": params,
-        });
-        let serialized = envelope.to_string();
-        let _ = self.inner.event_tx.send(AcpEvent::RpcLog(RpcLogEntry {
-            timestamp: now_hms(),
-            direction: RpcDirection::Outgoing,
-            summary: format!("req #{id} {method}"),
-            payload: truncate_log_payload(&serialized, 600),
-        }));
-
-        if self.inner.stdin_tx.send(serialized).is_err() {
-            self.inner.pending.lock().await.remove(&id);
-            return Err(RpcError::internal_error("ACP agent connection is closed"));
-        }
-
-        rx.await.unwrap_or_else(|_| {
-            Err(RpcError::internal_error(
-                "ACP agent request channel dropped",
-            ))
         })
+        .to_string();
+        self.inner.events.log(
+            RpcDirection::Outgoing,
+            format!("req #{id} {method}"),
+            &payload,
+        );
+        if self.inner.stdin_tx.send(payload).is_err() {
+            if let Some(pending) = self.inner.pending().as_mut() {
+                pending.remove(&id);
+            }
+            return Err(closed_error());
+        }
+        Ok(rx)
     }
 
-    pub fn notify<P: Serialize>(&self, method: &str, params: &P) -> Result<(), RpcError> {
-        let params_val = serde_json::to_value(params).unwrap_or(Value::Null);
-        let envelope = serde_json::json!({
+    pub fn notify(&self, method: &str, params: Value) -> Result<(), RpcError> {
+        let payload = json!({
             "jsonrpc": "2.0",
             "method": method,
-            "params": params_val,
-        });
-        let serialized = envelope.to_string();
-        let _ = self.inner.event_tx.send(AcpEvent::RpcLog(RpcLogEntry {
-            timestamp: now_hms(),
-            direction: RpcDirection::Outgoing,
-            summary: format!("notify {method}"),
-            payload: truncate_log_payload(&serialized, 600),
-        }));
+            "params": params,
+        })
+        .to_string();
+        self.inner
+            .events
+            .log(RpcDirection::Outgoing, format!("notify {method}"), &payload);
         self.inner
             .stdin_tx
-            .send(serialized)
-            .map_err(|_| RpcError::internal_error("ACP agent connection is closed"))
+            .send(payload)
+            .map_err(|_| closed_error())
     }
 
-    // ========================================================================
-    // High-level ACP Agent Operations
-    // ========================================================================
-
-    pub async fn initialize(
-        &self,
-        default_options_meta: Option<Value>,
-    ) -> Result<InitializeResponse, RpcError> {
+    pub async fn initialize(&self, meta: Option<Value>) -> Result<InitializeResponse, RpcError> {
         let req = InitializeRequest {
             protocol_version: PROTOCOL_VERSION,
             client_capabilities: Some(ClientCapabilities::full_tui()),
@@ -632,85 +511,29 @@ impl AcpClientHandle {
                 title: Some("ACP TUI".to_string()),
                 version: env!("CARGO_PKG_VERSION").to_string(),
             }),
-            meta: default_options_meta,
-        };
-        self.request("initialize", &req).await
-    }
-
-    pub async fn authenticate(&self, method_id: &str) -> Result<Value, RpcError> {
-        self.request_raw("authenticate", serde_json::json!({ "methodId": method_id }))
-            .await
-    }
-
-    pub async fn logout(&self) -> Result<Value, RpcError> {
-        self.request_raw("logout", serde_json::json!({})).await
-    }
-
-    pub async fn new_session(
-        &self,
-        cwd: &str,
-        additional_directories: Vec<String>,
-        mcp_servers: Vec<McpServer>,
-        meta: Option<Value>,
-    ) -> Result<NewSessionResponse, RpcError> {
-        let req = NewSessionRequest {
-            cwd: cwd.to_string(),
-            additional_directories,
-            mcp_servers,
             meta,
         };
-        self.request("session/new", &req).await
+        self.request("initialize", encode(req)?).await
     }
 
-    pub async fn load_session(
+    pub fn authenticate(
         &self,
-        session_id: &str,
-        cwd: &str,
-        additional_directories: Vec<String>,
-        mcp_servers: Vec<McpServer>,
-    ) -> Result<LoadSessionResponse, RpcError> {
-        let req = LoadSessionRequest {
-            session_id: session_id.to_string(),
-            cwd: cwd.to_string(),
-            additional_directories,
-            mcp_servers,
-            meta: None,
-        };
-        self.request("session/load", &req).await
+        method_id: &str,
+    ) -> impl Future<Output = Result<Value, RpcError>> + Send + use<> {
+        self.request_raw("authenticate", json!({ "methodId": method_id }))
     }
 
-    pub async fn resume_session(
-        &self,
-        session_id: &str,
-        cwd: &str,
-        additional_directories: Vec<String>,
-        mcp_servers: Vec<McpServer>,
-    ) -> Result<ResumeSessionResponse, RpcError> {
-        let req = ResumeSessionRequest {
-            session_id: session_id.to_string(),
-            cwd: cwd.to_string(),
-            additional_directories,
-            mcp_servers,
-        };
-        self.request("session/resume", &req).await
+    pub fn logout(&self) -> impl Future<Output = Result<Value, RpcError>> + Send + use<> {
+        self.request_raw("logout", json!({}))
     }
 
-    pub async fn fork_session(
+    /// `method` is one of `session/new`, `session/load`, `session/resume` and `session/fork`.
+    pub async fn setup_session(
         &self,
-        session_id: &str,
-        cwd: &str,
-        additional_directories: Vec<String>,
-        mcp_servers: Vec<McpServer>,
-        meta: Option<Value>,
-    ) -> Result<ForkSessionResponse, RpcError> {
-        let req = ForkSessionRequest {
-            session_id: session_id.to_string(),
-            cwd: cwd.to_string(),
-            additional_directories,
-            mcp_servers,
-            meta,
-        };
-        self.request("session/fork", &req).await
+        method: &'static str,
+        req: SessionSetupRequest,
+    ) -> Result<SessionSetupResponse, RpcError> {
+        self.request(method, encode(req)?).await
     }
 
     pub async fn list_sessions(
@@ -722,150 +545,144 @@ impl AcpClientHandle {
             cwd: cwd.map(String::from),
             cursor: cursor.map(String::from),
         };
-        self.request("session/list", &req).await
+        self.request("session/list", encode(req)?).await
     }
 
-    pub async fn delete_session(&self, session_id: &str) -> Result<Value, RpcError> {
-        self.request_raw(
-            "session/delete",
-            serde_json::json!({ "sessionId": session_id }),
-        )
-        .await
+    pub fn delete_session(
+        &self,
+        session_id: &str,
+    ) -> impl Future<Output = Result<Value, RpcError>> + Send + use<> {
+        self.request_raw("session/delete", json!({ "sessionId": session_id }))
     }
 
-    pub async fn close_session(&self, session_id: &str) -> Result<Value, RpcError> {
-        self.request_raw(
-            "session/close",
-            serde_json::json!({ "sessionId": session_id }),
-        )
-        .await
+    pub fn close_session(
+        &self,
+        session_id: &str,
+    ) -> impl Future<Output = Result<Value, RpcError>> + Send + use<> {
+        self.request_raw("session/close", json!({ "sessionId": session_id }))
     }
 
-    pub async fn set_mode(&self, session_id: &str, mode_id: &str) -> Result<Value, RpcError> {
+    pub fn set_mode(
+        &self,
+        session_id: &str,
+        mode_id: &str,
+    ) -> impl Future<Output = Result<Value, RpcError>> + Send + use<> {
         self.request_raw(
             "session/set_mode",
-            serde_json::json!({
-                "sessionId": session_id,
-                "modeId": mode_id,
-            }),
+            json!({ "sessionId": session_id, "modeId": mode_id }),
         )
-        .await
     }
 
-    pub async fn set_model_legacy(
+    pub fn set_model_legacy(
         &self,
         session_id: &str,
         model_id: &str,
-    ) -> Result<Value, RpcError> {
+    ) -> impl Future<Output = Result<Value, RpcError>> + Send + use<> {
         self.request_raw(
             "session/set_model",
-            serde_json::json!({
-                "sessionId": session_id,
-                "modelId": model_id,
-            }),
+            json!({ "sessionId": session_id, "modelId": model_id }),
         )
-        .await
     }
 
-    pub async fn set_config_option_select(
+    /// `value` is a string for select options and a boolean for toggles.
+    pub fn set_config_option(
         &self,
         session_id: &str,
         config_id: &str,
-        value: &str,
-    ) -> Result<SetSessionConfigOptionResponse, RpcError> {
-        let params = serde_json::json!({
+        value: &Value,
+    ) -> impl Future<Output = Result<SetSessionConfigOptionResponse, RpcError>> + Send + use<> {
+        let mut params = json!({
             "sessionId": session_id,
             "configId": config_id,
             "value": value,
         });
-        let raw = self
-            .request_raw("session/set_config_option", params)
-            .await?;
-        Ok(serde_json::from_value(raw).unwrap_or_default())
+        if value.is_boolean() {
+            params["type"] = "boolean".into();
+        }
+        let response = self.request_raw("session/set_config_option", params);
+        async move { Ok(serde_json::from_value(response.await?).unwrap_or_default()) }
     }
 
-    pub async fn set_config_option_bool(
+    pub fn prompt(
         &self,
         session_id: &str,
-        config_id: &str,
-        value: bool,
-    ) -> Result<SetSessionConfigOptionResponse, RpcError> {
-        let params = serde_json::json!({
-            "sessionId": session_id,
-            "configId": config_id,
-            "type": "boolean",
-            "value": value,
-        });
-        let raw = self
-            .request_raw("session/set_config_option", params)
-            .await?;
-        Ok(serde_json::from_value(raw).unwrap_or_default())
+        prompt: &[ContentBlock],
+    ) -> impl Future<Output = Result<PromptResponse, RpcError>> + Send + use<> {
+        self.request(
+            "session/prompt",
+            json!({ "sessionId": session_id, "prompt": prompt }),
+        )
     }
 
-    pub async fn prompt(
+    pub fn steer(
         &self,
         session_id: &str,
-        prompt: Vec<ContentBlock>,
-    ) -> Result<PromptResponse, RpcError> {
-        let req = PromptRequest {
-            session_id: session_id.to_string(),
-            prompt,
-            meta: None,
-        };
-        self.request("session/prompt", &req).await
-    }
-
-    pub async fn steer(
-        &self,
-        session_id: &str,
-        prompt: Vec<ContentBlock>,
-    ) -> Result<Value, RpcError> {
+        prompt: &[ContentBlock],
+    ) -> impl Future<Output = Result<Value, RpcError>> + Send + use<> {
         self.request_raw(
             "_session/steering",
-            serde_json::json!({
+            json!({
                 "sessionId": session_id,
                 "prompt": prompt,
-                "_meta": {
-                    "steering": {
-                        "idleBehavior": "promptRequired"
-                    }
-                }
+                "_meta": { "steering": { "idleBehavior": "promptRequired" } },
             }),
         )
-        .await
+    }
+
+    /// Whether the agent closed the connection.
+    pub fn is_closed(&self) -> bool {
+        self.inner.pending().is_none()
     }
 
     pub fn cancel(&self, session_id: &str) -> Result<(), RpcError> {
-        self.notify(
-            "session/cancel",
-            &serde_json::json!({ "sessionId": session_id }),
-        )
+        self.notify("session/cancel", json!({ "sessionId": session_id }))
     }
 
+    /// Kills the terminals, asks the agent to exit and kills it if it does not.
     pub async fn shutdown(&self) {
         self.inner.terminal_mgr.shutdown_all().await;
-        if let Some(mut child) = self.inner.child.lock().await.take() {
-            #[cfg(unix)]
-            if let Some(pid) = child.id() {
-                // Send SIGTERM first so ACP adapters like cursor-acp can cancel active runs cleanly
-                unsafe {
-                    libc_kill_sigterm(pid as i32);
-                }
-            }
-            let wait_res = tokio::time::timeout(Duration::from_millis(1500), child.wait()).await;
-            if wait_res.is_err() {
-                let _ = child.kill().await;
-                let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
-            }
+        let child = self
+            .inner
+            .child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let Some(mut child) = child else {
+            return;
+        };
+        let pid = child.id();
+        // SIGTERM first, so that adapters can cancel their active runs cleanly.
+        process::terminate_group(&child);
+        if tokio::time::timeout(Duration::from_millis(1500), child.wait())
+            .await
+            .is_err()
+        {
+            process::kill_group(&mut child);
+            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
         }
+        // A wrapper such as `npx` can exit before the agent it started.
+        process::kill_leftover_group(pid);
     }
 }
 
-#[cfg(unix)]
-unsafe fn libc_kill_sigterm(pid: i32) {
-    unsafe extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
+/// Maps Cursor's `cursor/ask_question` extension to a one-field elicitation form.
+fn cursor_question(params: &Value) -> CreateElicitationRequest {
+    let text = |key: &str| params.get(key).and_then(Value::as_str).map(String::from);
+    let answer = json!({ "type": "string", "title": "Answer" });
+    CreateElicitationRequest {
+        mode: "form".to_string(),
+        message: text("question")
+            .or_else(|| text("message"))
+            .unwrap_or_else(|| "Agent requested input".to_string()),
+        session_id: text("sessionId"),
+        tool_call_id: None,
+        elicitation_id: None,
+        url: None,
+        schema: Some(ElicitationSchema {
+            title: Some("Question".to_string()),
+            description: None,
+            properties: HashMap::from([("answer".to_string(), answer)]),
+            required: vec!["answer".to_string()],
+        }),
     }
-    const SIGTERM: i32 = 15;
-    let _ = unsafe { kill(pid, SIGTERM) };
 }

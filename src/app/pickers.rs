@@ -239,7 +239,7 @@ impl App {
                 selected: 0,
                 loading: true,
             }));
-            let tx = self.msg_tx.clone();
+            let tx = self.session_sender();
             let cwd = self.cwd.to_string_lossy().into_owned();
             tokio::spawn(async move {
                 let mut all = Vec::new();
@@ -254,14 +254,16 @@ impl App {
                             }
                         }
                         Err(e) => {
-                            let _ = tx
-                                .send(AppMsg::Error(format!("session/list failed: {}", e.message)));
+                            tx.send(AppMsg::Error(format!(
+                                "session/list failed: {}",
+                                e.user_message()
+                            )));
                             break;
                         }
                     }
                 }
                 all.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-                let _ = tx.send(AppMsg::SessionsListed(all));
+                tx.send(AppMsg::SessionsListed(all));
             });
             return;
         }
@@ -273,7 +275,7 @@ impl App {
             .store
             .load_session_records()
             .into_iter()
-            .filter(|r| r.agent_id == self.profile.id)
+            .filter(|r| r.agent_id == self.profile.id && r.cwd == self.cwd.to_string_lossy())
             .map(|r| SessionInfo {
                 session_id: r.session_id,
                 cwd: r.cwd,

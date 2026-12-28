@@ -3,30 +3,42 @@
 use super::*;
 
 impl App {
+    /// Whether a request belongs to a turn that the user is interrupting.
+    fn is_interrupted(&self, session_id: Option<&String>) -> bool {
+        self.cancel_requested && (session_id.is_none() || session_id == self.session_id.as_ref())
+    }
+
     pub(super) fn on_permission_request(&mut self, p: PendingPermission) {
-        let tc = p.request.tool_call.clone();
-        let idx = self.ensure_tool(&tc.tool_call_id);
-        self.apply_tool_fields(
-            idx,
-            tc.title,
-            tc.name,
-            tc.kind,
-            None,
-            tc.content,
-            tc.locations,
-            tc.raw_input,
-            None,
-            None,
-        );
+        // Subagents can ask too, but their tool calls are not part of this timeline.
+        if self.session_id.as_ref() == Some(&p.request.session_id) {
+            let tc = p.request.tool_call.clone();
+            let idx = self.ensure_tool(&tc.tool_call_id);
+            self.apply_tool_fields(
+                idx,
+                tc.title,
+                tc.name,
+                tc.kind,
+                None,
+                tc.content,
+                tc.locations,
+                tc.raw_input,
+                None,
+                None,
+            );
+        }
+        if self.is_interrupted(Some(&p.request.session_id)) {
+            let _ = p.responder.send(RequestPermissionResponse {
+                outcome: RequestPermissionOutcome::Cancelled,
+            });
+            return;
+        }
 
         if self.auto_approve {
-            let pick = p
-                .request
-                .options
-                .iter()
-                .find(|o| o.kind == "allow_always")
-                .or_else(|| p.request.options.iter().find(|o| o.kind == "allow_once"))
-                .map(|o| o.option_id.clone());
+            // "Always" would outlive the moment when auto-approve is switched off again.
+            let pick = ["allow_once", "allow_always"].iter().find_map(|kind| {
+                let option = p.request.options.iter().find(|o| o.kind == *kind)?;
+                Some(option.option_id.clone())
+            });
             if let Some(option_id) = pick {
                 let _ = p.responder.send(RequestPermissionResponse {
                     outcome: RequestPermissionOutcome::Selected { option_id },
@@ -42,6 +54,10 @@ impl App {
     }
 
     pub(super) fn on_elicitation_request(&mut self, e: PendingElicitation) {
+        if self.is_interrupted(e.request.session_id.as_ref()) {
+            // Dropping the responder answers with "cancel".
+            return;
+        }
         if self.busy {
             self.turn_gen.pause(Instant::now());
         }

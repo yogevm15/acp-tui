@@ -3,6 +3,15 @@
 use super::*;
 
 impl App {
+    /// Applies an update for the current session or for one of its subagents.
+    pub(super) fn on_session_update(&mut self, n: SessionNotification) {
+        if self.session_id.as_ref() == Some(&n.session_id) {
+            self.apply_session_update(n);
+        } else {
+            self.route_foreign_update(n);
+        }
+    }
+
     /// Updates for sessions other than the current one: subagent children are summarized in the sidebar.
     pub(super) fn route_foreign_update(&mut self, n: SessionNotification) {
         let Some(sub) = self
@@ -35,11 +44,15 @@ impl App {
                     return;
                 }
                 let text = c.content.as_display_text();
+                if text.is_empty() {
+                    return;
+                }
+                let replaying = self.replaying;
                 let last = self.timeline.len().checked_sub(1);
                 let mut appended = false;
                 if let Some(idx) = last
                     && let TimelineItem::UserMessage { id, text: t, .. } = &mut self.timeline[idx]
-                    && c.message_id.as_deref().is_some_and(|m| m == id)
+                    && c.message_id.as_deref().map_or(replaying, |m| m == id)
                 {
                     t.push_str(&text);
                     appended = true;
@@ -195,9 +208,6 @@ impl App {
                     .find(|o| o.category.as_deref() == Some("mode") || o.id == "mode")
                 {
                     opt.current_value = Value::String(current_mode_id.clone());
-                }
-                if !self.replaying && !self.opening {
-                    self.save_last_mode(&current_mode_id);
                 }
             }
             SessionUpdate::ConfigOptionUpdate { config_options } => {
@@ -593,13 +603,11 @@ impl App {
 
     /// Zed-style `_meta.terminal_info` / `terminal_output` / `terminal_exit` tool-call extensions.
     pub(super) fn apply_terminal_meta(&mut self, idx: usize, meta: &Value, command: &str) {
-        let session_id = self.session_id.clone().unwrap_or_default();
         let ensure = |terminals: &mut HashMap<String, TerminalSnapshot>, tid: &str| {
             terminals
                 .entry(tid.to_string())
                 .or_insert_with(|| TerminalSnapshot {
                     terminal_id: tid.to_string(),
-                    session_id: session_id.clone(),
                     command: command.to_string(),
                     cwd: String::new(),
                     output: String::new(),

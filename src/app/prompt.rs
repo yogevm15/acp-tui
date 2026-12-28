@@ -3,8 +3,52 @@
 use super::*;
 
 impl App {
-    pub(super) fn on_prompt_done(&mut self, result: Result<PromptResponse, RpcError>) {
+    /// Marks the turn as over: nothing runs any more and nobody waits for an answer.
+    pub(super) fn end_turn(&mut self, tool_status: &str) {
         self.busy = false;
+        self.turn_started = None;
+        self.cancel_requested = false;
+        let running: Vec<usize> = self.tool_index.values().copied().collect();
+        for idx in running {
+            if let Some(TimelineItem::ToolCall(card)) = self.timeline.get_mut(idx)
+                && card.is_running()
+            {
+                card.status = tool_status.to_string();
+                card.duration_ms
+                    .get_or_insert_with(|| card.started_at.elapsed().as_millis());
+                self.touch(idx);
+            }
+        }
+        self.cancel_all_interactions();
+    }
+
+    /// Sends the next queued message if the session is ready for it.
+    pub(super) fn send_next_queued(&mut self) {
+        let ready = self.status == ConnectionStatus::Connected
+            && self.session_id.is_some()
+            && !self.busy
+            && !self.opening
+            // A message must not overtake a mode or model change that was requested before it.
+            && self.settings_in_flight == 0;
+        if ready && let Some(next) = self.queued.pop_front() {
+            self.send_prompt(next);
+        }
+    }
+
+    /// Puts queued messages back into the input when they cannot be sent as planned.
+    pub(super) fn reclaim_queued(&mut self) {
+        if self.queued.is_empty() {
+            return;
+        }
+        let mut parts: Vec<String> = self.queued.drain(..).collect();
+        if !self.composer.is_empty() {
+            parts.push(self.composer.text());
+        }
+        self.composer.set_text(&parts.join("\n\n"));
+        self.toast("Queued messages moved back to the input", false);
+    }
+
+    pub(super) fn on_prompt_done(&mut self, result: Result<PromptResponse, RpcError>) {
         let now = Instant::now();
         let turn_duration = self
             .turn_started
@@ -52,7 +96,7 @@ impl App {
                     );
                     self.open_auth_picker();
                 } else if !self.cancel_requested {
-                    self.error(format!("Prompt failed: {}", e.message));
+                    self.error(format!("Prompt failed: {}", e.user_message()));
                 } else {
                     self.info("Interrupted by user");
                 }
@@ -90,32 +134,44 @@ impl App {
                 });
             }
         }
-        if cancelled {
-            let ids: Vec<usize> = self.tool_index.values().copied().collect();
-            for idx in ids {
-                if let Some(TimelineItem::ToolCall(card)) = self.timeline.get_mut(idx)
-                    && card.is_running()
-                {
-                    card.status = "cancelled".to_string();
-                    self.touch(idx);
-                }
-            }
+        self.end_turn(match (had_ok, cancelled) {
+            (_, true) => "cancelled",
+            (true, false) => "completed",
+            (false, false) => "failed",
+        });
+        let context = self.sent_rewind_context.take();
+        if !had_ok {
+            self.pending_rewind_context = context;
         }
-        self.cancel_requested = false;
-        self.cancel_all_interactions();
-        if let Some(next) = self.queued.pop_front() {
-            self.send_prompt(next);
+        if had_ok && !cancelled {
+            self.send_next_queued();
+        } else if self.auth_retry_prompt.is_none() {
+            // Whatever comes next should be the user's decision.
+            self.reclaim_queued();
         }
     }
 
     pub fn send_prompt(&mut self, text: String) {
+        self.send_prompt_with(text, true);
+    }
+
+    /// `echo`: whether to add the message to the timeline.
+    pub(super) fn send_prompt_with(&mut self, text: String, echo: bool) {
         let (Some(client), Some(sid)) = (self.client.clone(), self.session_id.clone()) else {
             self.queued.push_back(text);
-            if self.status == ConnectionStatus::Disconnected {
-                self.toast(
+            match self.status {
+                ConnectionStatus::Disconnected => self.toast(
                     "Not connected — the message waits until the agent reconnects",
                     true,
-                );
+                ),
+                ConnectionStatus::AuthRequired => {
+                    self.toast("The message waits until you log in (/login)", true)
+                }
+                // An earlier attempt to open a session failed.
+                ConnectionStatus::Connected if !self.opening => {
+                    self.open_session(SessionAction::New)
+                }
+                _ => {}
             }
             return;
         };
@@ -125,6 +181,7 @@ impl App {
             && let Some(ContentBlock::Text { text: t }) = payload.blocks.first_mut()
         {
             *t = format!("{ctx}\n\n{t}");
+            self.sent_rewind_context = Some(ctx);
         }
         if !self.session_has_prompt {
             self.session_has_prompt = true;
@@ -138,26 +195,23 @@ impl App {
                 self.session_title.as_deref().unwrap_or(""),
             );
         }
-        self.push_item(TimelineItem::UserMessage {
-            id: uuid::Uuid::new_v4().to_string(),
-            text,
-            attachments: payload.attached_labels,
-            timestamp: chrono::Local::now(),
-            steered: false,
-        });
+        if echo {
+            self.push_item(TimelineItem::UserMessage {
+                id: uuid::Uuid::new_v4().to_string(),
+                text,
+                attachments: payload.attached_labels,
+                timestamp: chrono::Local::now(),
+                steered: false,
+            });
+        }
         self.busy = true;
         self.cancel_requested = false;
         self.turn_started = Some(Instant::now());
         self.turn_gen = TurnGenTracker::default();
         self.scroll_from_bottom = 0;
-        let tx = self.msg_tx.clone();
-        tokio::spawn(async move {
-            let result = client.prompt(&sid, payload.blocks).await;
-            let _ = tx.send(AppMsg::PromptDone {
-                session_id: sid,
-                result,
-            });
-        });
+        let tx = self.session_sender();
+        let response = client.prompt(&sid, &payload.blocks);
+        tokio::spawn(async move { tx.send(AppMsg::PromptDone(response.await)) });
     }
 
     pub(super) fn steer_or_queue(&mut self, text: String) {
@@ -177,13 +231,13 @@ impl App {
         }
         let caps = self.caps().prompt_capabilities;
         let payload = build_prompt_blocks(&text, &self.cwd, &caps);
-        let tx = self.msg_tx.clone();
+        let tx = self.session_sender();
+        let response = client.steer(&sid, &payload.blocks);
         tokio::spawn(async move {
-            let result = client.steer(&sid, payload.blocks).await;
-            let _ = tx.send(AppMsg::SteerResult {
+            tx.send(AppMsg::SteerResult {
                 text,
                 attachments: payload.attached_labels,
-                result,
+                result: response.await,
             });
         });
     }
@@ -231,8 +285,16 @@ impl App {
             Some((n, a)) => (n.to_lowercase(), a.trim().to_string()),
             None => (rest.to_lowercase(), String::new()),
         };
-        if !LOCAL_COMMANDS.iter().any(|(n, _, _)| *n == name) || !self.tui_owns_command(&name) {
+        let Some((_, _, hint)) = LOCAL_COMMANDS.iter().find(|(n, _, _)| *n == name) else {
             return false;
+        };
+        if !self.tui_owns_command(&name) {
+            return false;
+        }
+        if hint.is_none() && !args.is_empty() {
+            self.composer.set_text(text);
+            self.toast(format!("/{name} takes no arguments"), true);
+            return true;
         }
 
         match name.as_str() {

@@ -64,7 +64,7 @@ pub struct RpcError {
 
 impl std::fmt::Display for RpcError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "[{}] {}", self.code, self.message)
+        write!(f, "[{}] {}", self.code, self.user_message())
     }
 }
 
@@ -74,7 +74,7 @@ impl RpcError {
     pub fn method_not_found(method: &str) -> Self {
         Self {
             code: ERR_METHOD_NOT_FOUND,
-            message: format!("\"Method not found\": {method}"),
+            message: format!("Method not found: {method}"),
             data: Some(serde_json::json!({ "method": method })),
         }
     }
@@ -100,6 +100,24 @@ impl RpcError {
             code: ERR_RESOURCE_NOT_FOUND,
             message: format!("Resource not found: {uri}"),
             data: Some(serde_json::json!({ "uri": uri })),
+        }
+    }
+
+    /// The message together with the detail that many agents put in `data`, where `message` is
+    /// often just "Internal error".
+    pub fn user_message(&self) -> String {
+        let detail = self.data.as_ref().and_then(|d| {
+            d.as_str().or_else(|| {
+                ["details", "message", "error", "reason"]
+                    .iter()
+                    .find_map(|k| d.get(k)?.as_str())
+            })
+        });
+        match detail.map(str::trim) {
+            Some(d) if !d.is_empty() && !self.message.contains(d) => {
+                format!("{}: {d}", self.message)
+            }
+            _ => self.message.clone(),
         }
     }
 
@@ -429,99 +447,40 @@ pub enum McpServer {
     },
 }
 
+impl McpServer {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Http { name, .. } | Self::Stdio { name, .. } => name,
+        }
+    }
+}
+
 // ============================================================================
 // Session Lifecycle, Modes, Models & Config Options
 // ============================================================================
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Params of `session/new`, `session/load`, `session/resume` and `session/fork`.
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct NewSessionRequest {
+pub struct SessionSetupRequest {
+    /// Absent for `session/new`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     pub cwd: String,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub additional_directories: Vec<String>,
     pub mcp_servers: Vec<McpServer>,
     #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
     pub meta: Option<Value>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Result of the methods that take a [`SessionSetupRequest`].
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct NewSessionResponse {
-    pub session_id: String,
+pub struct SessionSetupResponse {
+    /// Present for `session/new` and `session/fork`.
     #[serde(default)]
-    pub modes: Option<SessionModeState>,
-    #[serde(default)]
-    pub models: Option<LegacySessionModels>,
-    #[serde(default)]
-    pub config_options: Option<Vec<SessionConfigOption>>,
-    #[serde(rename = "_meta", default)]
-    pub meta: Option<Value>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LoadSessionRequest {
-    pub session_id: String,
-    pub cwd: String,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
-    pub additional_directories: Vec<String>,
-    pub mcp_servers: Vec<McpServer>,
-    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
-    pub meta: Option<Value>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LoadSessionResponse {
-    #[serde(default)]
-    pub modes: Option<SessionModeState>,
-    #[serde(default)]
-    pub models: Option<LegacySessionModels>,
-    #[serde(default)]
-    pub config_options: Option<Vec<SessionConfigOption>>,
-    #[serde(rename = "_meta", default)]
-    pub meta: Option<Value>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ResumeSessionRequest {
-    pub session_id: String,
-    pub cwd: String,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
-    pub additional_directories: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
-    pub mcp_servers: Vec<McpServer>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ResumeSessionResponse {
-    #[serde(default)]
-    pub modes: Option<SessionModeState>,
-    #[serde(default)]
-    pub models: Option<LegacySessionModels>,
-    #[serde(default)]
-    pub config_options: Option<Vec<SessionConfigOption>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ForkSessionRequest {
-    pub session_id: String,
-    pub cwd: String,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
-    pub additional_directories: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
-    pub mcp_servers: Vec<McpServer>,
-    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
-    pub meta: Option<Value>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ForkSessionResponse {
-    pub session_id: String,
+    pub session_id: Option<String>,
     #[serde(default)]
     pub modes: Option<SessionModeState>,
     #[serde(default)]
@@ -802,15 +761,6 @@ pub struct EmbeddedResourceContents {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PromptRequest {
-    pub session_id: String,
-    pub prompt: Vec<ContentBlock>,
-    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
-    pub meta: Option<Value>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct PromptResponse {
     #[serde(default = "default_stop_reason")]
     pub stop_reason: String,
@@ -902,6 +852,18 @@ pub enum SessionUpdate {
 }
 
 impl SessionUpdate {
+    /// Whether this adds to the conversation, as opposed to updating session settings or status.
+    pub fn is_conversation(&self) -> bool {
+        !matches!(
+            self,
+            Self::AvailableCommandsUpdate { .. }
+                | Self::CurrentModeUpdate { .. }
+                | Self::ConfigOptionUpdate { .. }
+                | Self::SessionInfoUpdate(_)
+                | Self::UsageUpdate(_)
+        )
+    }
+
     pub fn from_value(v: Value) -> Self {
         let kind = v
             .get("sessionUpdate")

@@ -1,12 +1,12 @@
 use crate::acp::types::*;
-use crate::app::{App, AppInit, SessionAction};
-use crate::config::{AppStateStore, ResolvedAgentProfile, SavedPrefs, load_agents};
-use crate::state::{ActiveModal, CompletionPopupKind, TimelineItem, ToolCallCard};
+use crate::app::App;
+use crate::config::load_agents;
+use crate::state::{ActiveModal, TimelineItem, ToolCallCard};
+use crate::test_support::*;
 use crate::ui::composer::{Composer, build_prompt_blocks, fuzzy_score, rank_candidates};
 use crate::ui::markdown::{render_markdown, render_unified_diff, strip_ansi};
 use crate::ui::theme::Theme;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use std::collections::HashMap;
+use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use std::time::{Duration, Instant};
 
 #[test]
@@ -153,10 +153,7 @@ fn loads_jetbrains_acp_json() {
     assert!(agents[0].available);
     assert!(!agents[1].available);
     assert_eq!(agents[0].env.get("A").map(String::as_str), Some("1"));
-    assert_eq!(
-        agents[0].default_options_json.as_ref().unwrap()["default_config_options"]["mode"],
-        "plan"
-    );
+    assert_eq!(agents[0].default_config_options["mode"], "plan");
     assert_eq!(agents[1].mcp_servers.len(), 1);
     assert!(load_agents(Some(&dir.path().join("missing.json"))).is_err());
 }
@@ -188,16 +185,8 @@ fn ranking_prefers_prefix_and_drops_loose_matches() {
     assert_eq!(ranked, vec!["GPT—Codex"]);
 }
 
-fn key(code: KeyCode) -> KeyEvent {
-    KeyEvent::new(code, KeyModifiers::NONE)
-}
-
-fn ctrl(c: char) -> KeyEvent {
-    KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
-}
-
 /// Draws the current state at many terminal sizes, including degenerate ones.
-fn draw_at_all_sizes(app: &mut App) {
+pub(crate) fn draw_at_all_sizes(app: &mut App) {
     const WIDTHS: &[u16] = &[
         0, 1, 2, 3, 4, 5, 8, 10, 13, 17, 20, 23, 30, 40, 60, 80, 99, 100, 101, 120, 233,
     ];
@@ -211,7 +200,7 @@ fn draw_at_all_sizes(app: &mut App) {
     }
 }
 
-fn draw_every_view_at_all_sizes(app: &mut App) {
+pub(crate) fn draw_every_view_at_all_sizes(app: &mut App) {
     draw_at_all_sizes(app);
     for _ in 0..5 {
         app.toast(
@@ -263,197 +252,9 @@ fn draw_every_view_at_all_sizes(app: &mut App) {
 }
 
 /// Drives the real `App` against `tests/fixtures/mock_agent.py`.
-#[tokio::test(flavor = "multi_thread")]
-async fn end_to_end_with_mock_agent() {
-    if crate::config::find_binary_in_path("python3").is_none() {
-        return;
-    }
-    let data_dir = tempfile::tempdir().unwrap();
-    unsafe { std::env::set_var("ACP_TUI_DATA_DIR", data_dir.path()) };
-    let cwd = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let script = cwd.join("tests/fixtures/mock_agent.py");
-    let profile = ResolvedAgentProfile {
-        id: "mock".into(),
-        command: "python3".into(),
-        args: vec![
-            script.to_string_lossy().into_owned(),
-            format!("{}/", cwd.display()),
-        ],
-        env: HashMap::new(),
-        available: true,
-        default_options_json: None,
-        mcp_servers: Vec::new(),
-    };
-    let (acp_tx, mut acp_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (msg_tx, mut msg_rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut app = App::new(AppInit {
-        acp_json_path: std::path::PathBuf::from("acp.json"),
-        store: AppStateStore::new(),
-        prefs: SavedPrefs::default(),
-        theme: Theme::opencode_dark(),
-        profiles: vec![profile.clone()],
-        profile,
-        cwd: cwd.clone(),
-        add_dirs: Vec::new(),
-        cli_mode: Some("plan".into()),
-        cli_model: None,
-        initial_prompt: None,
-        auto_approve: false,
-        acp_tx,
-        msg_tx,
-    });
-    draw_every_view_at_all_sizes(&mut app);
-    app.connect(Some(SessionAction::New));
-
-    async fn pump(
-        app: &mut App,
-        acp_rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::acp::client::AcpEvent>,
-        msg_rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::app::AppMsg>,
-        until: impl Fn(&App) -> bool,
-    ) {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while !until(app) {
-            assert!(Instant::now() < deadline, "timed out waiting for app state");
-            tokio::select! {
-                biased;
-                Some(ev) = acp_rx.recv() => app.handle_acp(ev),
-                Some(m) = msg_rx.recv() => app.handle_msg(m),
-                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
-            }
-        }
-    }
-
-    pump(&mut app, &mut acp_rx, &mut msg_rx, |a| {
-        a.session_id.is_some() && !a.agent_commands.is_empty()
-    })
-    .await;
-    assert_eq!(app.agent_display_name(), "Mock Agent 1.0");
-    assert_eq!(
-        app.current_mode_id().as_deref(),
-        Some("plan"),
-        "--mode applied via session/set_mode"
-    );
-    assert_eq!(app.current_model_label().as_deref(), Some("Model One"));
-    assert!(
-        app.all_slash_defs()
-            .iter()
-            .any(|c| c.name == "review" && !c.is_builtin_ui)
-    );
-
-    // Terminals that remap ctrl+arrows to readline `\eb` / `\ef` and Home/End to ctrl+a / ctrl+e.
-    let alt = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
-    app.composer.set_text("alpha beta gamma");
-    app.handle_key(alt('b'));
-    assert_eq!(app.composer.col, 11);
-    app.handle_key(alt('b'));
-    assert_eq!(app.composer.col, 6);
-    app.handle_key(alt('f'));
-    assert_eq!(app.composer.col, 11);
-    app.handle_key(ctrl('a'));
-    assert_eq!(app.composer.col, 0);
-    app.handle_key(alt('d'));
-    assert_eq!(app.composer.text(), "beta gamma");
-    app.handle_key(ctrl('e'));
-    assert_eq!(app.composer.col, "beta gamma".len());
-    app.composer.clear();
-
-    // `/model <partial>` completes model values and Enter applies the choice.
-    app.composer.set_text("/model tw");
-    app.refresh_completion();
-    let popup = app.completion.as_ref().expect("model completion popup");
-    assert!(matches!(popup.kind, CompletionPopupKind::CommandArg));
-    assert_eq!(popup.candidates.len(), 1);
-    assert_eq!(popup.candidates[0].value, "m2");
-    app.handle_key(key(KeyCode::Enter));
-    assert!(app.composer.is_empty());
-    assert_eq!(app.current_model_id().as_deref(), Some("m2"));
-
-    app.composer.set_text("hi there");
-    app.handle_key(key(KeyCode::Enter));
-    assert!(app.busy);
-
-    pump(&mut app, &mut acp_rx, &mut msg_rx, |a| {
-        matches!(a.modal, Some(ActiveModal::Permission(_)))
-    })
-    .await;
-    draw_at_all_sizes(&mut app);
-    app.handle_key(key(KeyCode::Enter));
-
-    pump(&mut app, &mut acp_rx, &mut msg_rx, |a| !a.busy).await;
-    let reply = app.timeline.iter().find_map(|i| match i {
-        TimelineItem::AssistantMessage { text, .. } => Some(text.clone()),
-        _ => None,
-    });
-    assert_eq!(
-        reply.as_deref(),
-        Some("Echo: hi there | [package] | from-terminal")
-    );
-    let statuses: Vec<String> = app
-        .timeline
-        .iter()
-        .filter_map(|i| match i {
-            TimelineItem::ToolCall(c) => Some(c.status.clone()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(statuses, vec!["completed", "completed"]);
-    assert_eq!(app.plan.len(), 2);
-    assert_eq!(app.usage.context_size, 200000);
-    assert_eq!(app.modified_files()[0].added, 1);
-
-    // Render a frame to make sure layout code handles the populated state.
-    let backend = ratatui::backend::TestBackend::new(120, 40);
-    let mut terminal = ratatui::Terminal::new(backend).unwrap();
-    terminal
-        .draw(|f| crate::ui::render::draw(f, &mut app))
-        .unwrap();
-    let screen: String = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|c| c.symbol())
-        .collect();
-    assert!(screen.contains("Mock Agent"));
-    assert!(screen.contains("from-terminal"));
-
-    draw_every_view_at_all_sizes(&mut app);
-
-    if let Some(c) = app.client.clone() {
-        c.shutdown().await;
-    }
-}
-
 #[test]
 fn mouse_click_expands_steps_and_live_thinking() {
-    let cwd = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let profile = ResolvedAgentProfile {
-        id: "mock".into(),
-        command: "python3".into(),
-        args: Vec::new(),
-        env: HashMap::new(),
-        available: true,
-        default_options_json: None,
-        mcp_servers: Vec::new(),
-    };
-    let (acp_tx, _acp_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (msg_tx, _msg_rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut app = App::new(AppInit {
-        acp_json_path: std::path::PathBuf::from("acp.json"),
-        store: AppStateStore::new(),
-        prefs: SavedPrefs::default(),
-        theme: Theme::opencode_dark(),
-        profiles: vec![profile.clone()],
-        profile,
-        cwd,
-        add_dirs: Vec::new(),
-        cli_mode: None,
-        cli_model: None,
-        initial_prompt: None,
-        auto_approve: false,
-        acp_tx,
-        msg_tx,
-    });
+    let mut app = test_app();
 
     app.push_item(TimelineItem::AssistantThought {
         id: Some("t1".into()),
@@ -591,34 +392,7 @@ fn mouse_click_expands_steps_and_live_thinking() {
 
 #[test]
 fn help_modal_expands_and_wraps_without_clipping() {
-    let cwd = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let profile = ResolvedAgentProfile {
-        id: "mock".into(),
-        command: "python3".into(),
-        args: Vec::new(),
-        env: HashMap::new(),
-        available: true,
-        default_options_json: None,
-        mcp_servers: Vec::new(),
-    };
-    let (acp_tx, _acp_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (msg_tx, _msg_rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut app = App::new(AppInit {
-        acp_json_path: std::path::PathBuf::from("acp.json"),
-        store: AppStateStore::new(),
-        prefs: SavedPrefs::default(),
-        theme: Theme::opencode_dark(),
-        profiles: vec![profile.clone()],
-        profile,
-        cwd,
-        add_dirs: Vec::new(),
-        cli_mode: None,
-        cli_model: None,
-        initial_prompt: None,
-        auto_approve: false,
-        acp_tx,
-        msg_tx,
-    });
+    let mut app = test_app();
 
     let render_screen = |app: &mut App, w: u16, h: u16| -> String {
         let backend = ratatui::backend::TestBackend::new(w, h);
@@ -664,37 +438,6 @@ fn help_modal_expands_and_wraps_without_clipping() {
         other => panic!("expected help modal, got {other:?}"),
     };
     assert!(clamped_scroll > 0 && clamped_scroll < 50);
-}
-
-fn test_app() -> App {
-    let cwd = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let profile = ResolvedAgentProfile {
-        id: "mock".into(),
-        command: "python3".into(),
-        args: Vec::new(),
-        env: HashMap::new(),
-        available: true,
-        default_options_json: None,
-        mcp_servers: Vec::new(),
-    };
-    let (acp_tx, _acp_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (msg_tx, _msg_rx) = tokio::sync::mpsc::unbounded_channel();
-    App::new(AppInit {
-        acp_json_path: std::path::PathBuf::from("acp.json"),
-        store: AppStateStore::new(),
-        prefs: SavedPrefs::default(),
-        theme: Theme::opencode_dark(),
-        profiles: vec![profile.clone()],
-        profile,
-        cwd,
-        add_dirs: Vec::new(),
-        cli_mode: None,
-        cli_model: None,
-        initial_prompt: None,
-        auto_approve: false,
-        acp_tx,
-        msg_tx,
-    })
 }
 
 #[test]
@@ -1300,231 +1043,4 @@ fn undo_and_rewind_restore_files_truncate_timeline_and_edit_prompt() {
     assert!(app.modified_files().is_empty());
     assert_eq!(std::fs::read_to_string(&existing).unwrap(), "v0\n");
     assert_eq!(app.composer.text(), "first prompt");
-
-    // Verify ForkSessionRequest serializes `_meta.jetbrains.air.fork` properly.
-    let req = ForkSessionRequest {
-        session_id: "s1".into(),
-        cwd: "/tmp".into(),
-        additional_directories: Vec::new(),
-        mcp_servers: Vec::new(),
-        meta: Some(serde_json::json!({
-            "jetbrains": { "air": { "fork": { "version": 1, "messageId": "a1" } } }
-        })),
-    };
-    let v = serde_json::to_value(&req).unwrap();
-    assert_eq!(v["_meta"]["jetbrains"]["air"]["fork"]["messageId"], "a1");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn rewind_preserves_mode_and_model_and_prefs_persist_across_restarts() {
-    if crate::config::find_binary_in_path("python3").is_none() {
-        return;
-    }
-    let data_dir = tempfile::tempdir().unwrap();
-    unsafe { std::env::set_var("ACP_TUI_DATA_DIR", data_dir.path()) };
-    let cwd = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let script = cwd.join("tests/fixtures/mock_agent.py");
-    let profile = ResolvedAgentProfile {
-        id: "mock".into(),
-        command: "python3".into(),
-        args: vec![
-            script.to_string_lossy().into_owned(),
-            format!("{}/", cwd.display()),
-        ],
-        env: HashMap::new(),
-        available: true,
-        default_options_json: None,
-        mcp_servers: Vec::new(),
-    };
-
-    async fn pump(
-        app: &mut App,
-        acp_rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::acp::client::AcpEvent>,
-        msg_rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::app::AppMsg>,
-        until: impl Fn(&App) -> bool,
-    ) {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while !until(app) {
-            assert!(Instant::now() < deadline, "timed out waiting for app state");
-            tokio::select! {
-                biased;
-                Some(ev) = acp_rx.recv() => app.handle_acp(ev),
-                Some(m) = msg_rx.recv() => app.handle_msg(m),
-                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
-            }
-        }
-    }
-
-    // 1. First run: start with default mode ("code") and model ("m1"), switch to "plan" and "m2".
-    let (acp_tx, mut acp_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (msg_tx, mut msg_rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut app1 = App::new(AppInit {
-        acp_json_path: std::path::PathBuf::from("acp.json"),
-        store: AppStateStore::new(),
-        prefs: SavedPrefs::default(),
-        theme: Theme::opencode_dark(),
-        profiles: vec![profile.clone()],
-        profile: profile.clone(),
-        cwd: cwd.clone(),
-        add_dirs: Vec::new(),
-        cli_mode: None,
-        cli_model: None,
-        initial_prompt: None,
-        auto_approve: false,
-        acp_tx,
-        msg_tx,
-    });
-    app1.connect(Some(SessionAction::New));
-    pump(&mut app1, &mut acp_rx, &mut msg_rx, |a| {
-        a.session_id.is_some()
-    })
-    .await;
-    assert_eq!(app1.current_mode_id().as_deref(), Some("code"));
-    assert_eq!(app1.current_model_id().as_deref(), Some("m1"));
-
-    app1.apply_mode("plan");
-    app1.apply_model("m2");
-    assert_eq!(app1.current_mode_id().as_deref(), Some("plan"));
-    assert_eq!(app1.current_model_id().as_deref(), Some("m2"));
-
-    // Send a prompt, then rewind to it via `/rewind`: mode and model must stay "plan" and "m2"!
-    app1.push_item(TimelineItem::UserMessage {
-        id: "u1".into(),
-        text: "turn one".into(),
-        attachments: Vec::new(),
-        timestamp: chrono::Local::now(),
-        steered: false,
-    });
-    app1.push_item(TimelineItem::AssistantMessage {
-        id: Some("a1".into()),
-        text: "reply one".into(),
-        timestamp: chrono::Local::now(),
-    });
-    app1.session_has_prompt = true;
-
-    app1.composer.set_text("/rewind");
-    app1.handle_key(key(KeyCode::Enter));
-    assert!(matches!(app1.modal, Some(ActiveModal::Rewind(_))));
-    app1.handle_key(key(KeyCode::Enter));
-    pump(&mut app1, &mut acp_rx, &mut msg_rx, |a| {
-        !a.opening && a.session_id.is_some()
-    })
-    .await;
-    assert_eq!(
-        app1.current_mode_id().as_deref(),
-        Some("plan"),
-        "/rewind must preserve mode"
-    );
-    assert_eq!(
-        app1.current_model_id().as_deref(),
-        Some("m2"),
-        "/rewind must preserve model"
-    );
-
-    // Also simulate RewindFork returning `modes: None, models: None` — must not clear mode/model.
-    app1.pending_session_overrides = Some(crate::app::SessionOverrides {
-        mode: Some("plan".into()),
-        model: Some("m2".into()),
-        ..Default::default()
-    });
-    app1.handle_msg(crate::app::AppMsg::SessionOpened(
-        crate::app::SessionOpened {
-            kind: crate::app::session::OpenedKind::Rewound,
-            session_id: "s-fork".into(),
-            cwd: cwd.to_string_lossy().into_owned(),
-            modes: None,
-            models: None,
-            config_options: Vec::new(),
-            fallback_context: None,
-        },
-    ));
-    assert_eq!(app1.current_mode_id().as_deref(), Some("plan"));
-    assert_eq!(app1.current_model_id().as_deref(), Some("m2"));
-
-    if let Some(c) = app1.client.clone() {
-        c.shutdown().await;
-    }
-
-    // 2. Restart CLI with no `--mode`/`--model`: loads saved prefs and keeps "plan" and "m2".
-    let store2 = AppStateStore::new();
-    let prefs2 = store2.load_prefs();
-    assert_eq!(
-        prefs2.last_mode_by_agent.get("mock").map(String::as_str),
-        Some("plan")
-    );
-    assert_eq!(
-        prefs2.last_model_by_agent.get("mock").map(String::as_str),
-        Some("m2")
-    );
-
-    let (acp_tx2, mut acp_rx2) = tokio::sync::mpsc::unbounded_channel();
-    let (msg_tx2, mut msg_rx2) = tokio::sync::mpsc::unbounded_channel();
-    let mut app2 = App::new(AppInit {
-        acp_json_path: std::path::PathBuf::from("acp.json"),
-        store: store2,
-        prefs: prefs2,
-        theme: Theme::opencode_dark(),
-        profiles: vec![profile.clone()],
-        profile: profile.clone(),
-        cwd: cwd.clone(),
-        add_dirs: Vec::new(),
-        cli_mode: None,
-        cli_model: None,
-        initial_prompt: None,
-        auto_approve: false,
-        acp_tx: acp_tx2,
-        msg_tx: msg_tx2,
-    });
-    app2.connect(Some(SessionAction::New));
-    pump(&mut app2, &mut acp_rx2, &mut msg_rx2, |a| {
-        a.session_id.is_some()
-    })
-    .await;
-    assert_eq!(
-        app2.current_mode_id().as_deref(),
-        Some("plan"),
-        "restarted CLI keeps last mode"
-    );
-    assert_eq!(
-        app2.current_model_id().as_deref(),
-        Some("m2"),
-        "restarted CLI keeps last model"
-    );
-
-    if let Some(c) = app2.client.clone() {
-        c.shutdown().await;
-    }
-
-    // 3. Explicit `--mode` still overrides saved prefs.
-    let store3 = AppStateStore::new();
-    let prefs3 = store3.load_prefs();
-    let (acp_tx3, mut acp_rx3) = tokio::sync::mpsc::unbounded_channel();
-    let (msg_tx3, mut msg_rx3) = tokio::sync::mpsc::unbounded_channel();
-    let mut app3 = App::new(AppInit {
-        acp_json_path: std::path::PathBuf::from("acp.json"),
-        store: store3,
-        prefs: prefs3,
-        theme: Theme::opencode_dark(),
-        profiles: vec![profile.clone()],
-        profile,
-        cwd,
-        add_dirs: Vec::new(),
-        cli_mode: Some("code".into()),
-        cli_model: None,
-        initial_prompt: None,
-        auto_approve: false,
-        acp_tx: acp_tx3,
-        msg_tx: msg_tx3,
-    });
-    app3.connect(Some(SessionAction::New));
-    pump(&mut app3, &mut acp_rx3, &mut msg_rx3, |a| {
-        a.session_id.is_some()
-    })
-    .await;
-    assert_eq!(app3.current_mode_id().as_deref(), Some("code"));
-    assert_eq!(app3.current_model_id().as_deref(), Some("m2"));
-
-    if let Some(c) = app3.client.clone() {
-        c.shutdown().await;
-    }
 }

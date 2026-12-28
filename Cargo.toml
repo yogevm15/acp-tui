@@ -27,3 +27,7 @@ uuid = { version = "1.16", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "3.19"
+
+# Dependencies (syntect, ratatui, ...) are slow enough unoptimized to make debug builds sluggish.
+[profile.dev.package."*"]
+opt-level = 2
