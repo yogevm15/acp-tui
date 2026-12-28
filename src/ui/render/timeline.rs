@@ -981,7 +981,8 @@ pub fn timeline_lines(app: &App, range: Range<usize>) -> Vec<Line<'static>> {
             let mut line = line.clone();
             for span in &mut line.spans {
                 if span.content == SPINNER_SLOT {
-                    span.content = app.spinner().into();
+                    // Selected text must not change with every frame.
+                    *span = decoration(Span::styled(app.spinner(), span.style));
                 }
             }
             line

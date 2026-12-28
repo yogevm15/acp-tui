@@ -340,6 +340,20 @@ mod tests {
     }
 
     #[test]
+    fn the_spinner_does_not_end_a_selection() {
+        let mut app = test_app();
+        app.busy = true;
+        app.push_item(thought("First."));
+        let (col, row) = find(&draw(&mut app), "Thinking…");
+        drag(&mut app, (col - 2, row), (col + 8, row));
+        assert_eq!(copied(&mut app).as_deref(), Some(" Thinking…"));
+        draw(&mut app);
+        app.tick();
+        draw(&mut app);
+        assert!(app.selection.is_some());
+    }
+
+    #[test]
     fn wide_characters_are_copied_from_the_screen_without_gaps() {
         let mut app = test_app();
         type_text(&mut app, "xy 你好世界");
