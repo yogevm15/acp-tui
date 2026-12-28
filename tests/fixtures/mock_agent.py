@@ -12,6 +12,7 @@ Flags select capabilities and faults, prompts select what a turn does:
 
   "burst N"   N message chunks written together with the response
   "slow"      runs until it is cancelled
+  "log"       replies with the methods the agent received so far
   "fail"      the prompt fails with an error whose cause is in `data`
   "crash"     a tool starts, then the process exits
   otherwise   plan, permission, terminal and an echo of the prompt
