@@ -706,31 +706,34 @@ fn draw_permission(f: &mut Frame, app: &App, p: &mut PermissionModalState, area:
     let t = &app.theme;
     let w = area.width.saturating_sub(8).min(110);
     let iw = w.saturating_sub(4) as usize;
-    let (header, detail) = permission_text(app, &p.pending.request, iw);
+    update_permission_detail(app, p, iw);
     let options = &p.pending.request.options;
+    let Some(PermissionDetail { header, lines, .. }) = &p.detail else {
+        return Rect::default();
+    };
 
     // The options and the header come first. The details can scroll and get the remaining rows,
     // which are those inside the borders without the two that `centered` leaves free.
     let rows = area.height.saturating_sub(4) as usize;
     let options_shown = options.len().min(rows.saturating_sub(1).max(1));
     let rest = rows.saturating_sub(options_shown + 1);
-    let spacious = rest >= detail.len().min(4) + 3;
-    let detail_shown = if spacious { rest - 3 } else { rest }.min(detail.len());
-    p.diff_scroll = p.diff_scroll.min(detail.len() - detail_shown);
+    let spacious = rest >= lines.len().min(4) + 3;
+    let detail_shown = if spacious { rest - 3 } else { rest }.min(lines.len());
+    p.diff_scroll = p.diff_scroll.min(lines.len() - detail_shown);
 
-    let hidden_detail = (detail_shown < detail.len()).then(|| {
-        let (first, total) = (p.diff_scroll + 1, detail.len());
+    let hidden_detail = (detail_shown < lines.len()).then(|| {
+        let (first, total) = (p.diff_scroll + 1, lines.len());
         match detail_shown {
             0 => format!(" {total} lines hidden "),
             1 => format!(" line {first} of {total} · pgup/pgdn "),
             n => format!(" {first}-{} of {total} lines · pgup/pgdn ", first + n - 1),
         }
     });
-    let mut body = vec![header];
-    if spacious && !detail.is_empty() {
+    let mut body = vec![header.clone()];
+    if spacious && !lines.is_empty() {
         body.push(Line::raw(""));
     }
-    body.extend(detail.into_iter().skip(p.diff_scroll).take(detail_shown));
+    body.extend(lines.iter().skip(p.diff_scroll).take(detail_shown).cloned());
     if spacious {
         body.push(Line::raw(""));
         body.push(Line::from(Span::styled(
@@ -798,6 +801,29 @@ fn permission_option(
     pad_bg(line, width, row_bg(selected, t))
 }
 
+/// Renders what a permission request is about, unless that was done for an earlier frame.
+fn update_permission_detail(app: &App, p: &mut PermissionModalState, width: usize) {
+    let req = &p.pending.request;
+    let card = own_tool_index(app, req);
+    let key = PermissionDetailKey {
+        card_rev: card.and_then(|i| app.item_revs.get(i)).copied(),
+        width,
+        epoch: app.render_epoch,
+    };
+    if p.detail.as_ref().is_none_or(|d| d.key != key) {
+        let (header, lines) = permission_text(app, req, width);
+        p.detail = Some(PermissionDetail { key, header, lines });
+    }
+}
+
+/// The timeline item of the tool call that a request is about. Tool calls of a subagent are not in
+/// the timeline, and could have the id of one that is.
+fn own_tool_index(app: &App, req: &RequestPermissionRequest) -> Option<usize> {
+    let own_session = app.session_id.as_ref() == Some(&req.session_id);
+    let index = app.tool_index.get(&req.tool_call.tool_call_id);
+    index.filter(|_| own_session).copied()
+}
+
 /// What a permission request is about: a header line and the details below it.
 fn permission_text(
     app: &App,
@@ -806,16 +832,10 @@ fn permission_text(
 ) -> (Line<'static>, Vec<Line<'static>>) {
     let t = &app.theme;
     let tc = &req.tool_call;
-    // Tool calls of a subagent are not in the timeline, and could have the id of one that is.
-    let own_session = app.session_id.as_ref() == Some(&req.session_id);
-    let card = app
-        .tool_index
-        .get(&tc.tool_call_id)
-        .filter(|_| own_session)
-        .and_then(|&i| match app.timeline.get(i) {
-            Some(TimelineItem::ToolCall(c)) => Some(c),
-            _ => None,
-        });
+    let card = own_tool_index(app, req).and_then(|i| match app.timeline.get(i) {
+        Some(TimelineItem::ToolCall(c)) => Some(c),
+        _ => None,
+    });
     let kind = tc
         .kind
         .as_deref()
@@ -839,14 +859,14 @@ fn permission_text(
     };
 
     let label = format!("{} ", kind.to_uppercase());
-    let one_line = title.replace('\n', " ");
+    let one_line = show_controls(title).replace('\n', " ");
     let shown_title = truncate_w(&one_line, width.saturating_sub(cells::width(&label)));
     let title_style = Style::default().fg(t.text).add_modifier(Modifier::BOLD);
 
     let mut detail: Vec<Line<'static>> = Vec::new();
     if let Some(command) = command {
         detail.extend(plain_wrap(
-            command,
+            &show_controls(command),
             width,
             Style::default().fg(t.text).bg(t.code_bg),
             vec![Span::styled("$ ", Style::default().fg(t.secondary))],
@@ -883,7 +903,7 @@ fn permission_text(
     }
     // Everything that is about to be approved must be readable.
     if shown_title != one_line && command.map(str::trim) != Some(title) {
-        let full_title = plain_wrap(title, width, title_style, vec![], vec![]);
+        let full_title = plain_wrap(&show_controls(title), width, title_style, vec![], vec![]);
         detail.splice(0..0, full_title);
     }
 

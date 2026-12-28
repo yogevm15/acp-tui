@@ -2,6 +2,7 @@ use crate::acp::client::{PendingElicitation, PendingPermission, RpcLogEntry};
 use crate::acp::types::{AvailableCommand, Cost, SessionInfo, ToolCallLocation, Usage};
 use chrono::{DateTime, Local};
 use ratatui::layout::Rect;
+use ratatui::text::Line;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -64,6 +65,7 @@ impl ToolCallCard {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)] // Tool calls are the common case.
 pub enum TimelineItem {
     UserMessage {
         id: String,
@@ -183,6 +185,14 @@ pub struct ToastMessage {
     pub text: String,
     pub is_error: bool,
     pub created_at: Instant,
+}
+
+impl ToastMessage {
+    pub fn is_expired(&self) -> bool {
+        // An error is often shown nowhere else, so there must be time to read it.
+        let lifetime = if self.is_error { 8000 } else { 3500 };
+        self.created_at.elapsed() >= Duration::from_millis(lifetime)
+    }
 }
 
 // ============================================================================
@@ -356,6 +366,22 @@ pub struct PermissionModalState {
     pub pending: PendingPermission,
     pub selected: usize,
     pub diff_scroll: usize,
+    pub detail: Option<PermissionDetail>,
+}
+
+/// The rendered command or diff that a permission is about.
+#[derive(Debug)]
+pub struct PermissionDetail {
+    pub key: PermissionDetailKey,
+    pub header: Line<'static>,
+    pub lines: Vec<Line<'static>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PermissionDetailKey {
+    pub card_rev: Option<u64>,
+    pub width: usize,
+    pub epoch: u64,
 }
 
 /// JSON type of a value that is entered as text.
@@ -439,6 +465,7 @@ impl RewindModalState {
 }
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // There is only one.
 pub enum ActiveModal {
     CommandPalette(PaletteModalState),
     Picker(PickerModalState),

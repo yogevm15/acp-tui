@@ -17,22 +17,25 @@ use crate::ui::theme::Theme;
 use composer::*;
 use modals::*;
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
-    StatefulWidget, Widget,
+    Block, BorderType, Borders, Clear, Padding, Paragraph, Scrollbar, ScrollbarOrientation,
+    ScrollbarState, StatefulWidget, Widget,
 };
 use selection::*;
 use sidebar::*;
 use std::collections::HashMap;
 use std::time::Duration;
 use text::*;
+pub use timeline::timeline_text;
 use timeline::*;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const SIDEBAR_WIDTH: u16 = 38;
+const MAX_TOAST_LINES: usize = 4;
 
 /// The sidebar is hidden on terminals with fewer columns.
 pub const SIDEBAR_MIN_COLUMNS: u16 = 100;
@@ -59,20 +62,7 @@ fn render_stateful<W: StatefulWidget>(f: &mut Frame, widget: W, area: Rect, stat
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
-    let last_width = app.timeline_hit.activity_rect.width;
-    if last_width != 0 && last_width != area.width {
-        app.keep_timeline_position();
-    }
-    app.timeline_hit.view_rect = Rect::default();
-    app.timeline_hit.inner_rect = Rect::default();
-    app.timeline_hit.sidebar_rect = None;
-    app.timeline_hit.composer_rect = None;
-    app.timeline_hit.modal_rect = None;
-    app.timeline_hit.activity_rect = Rect::default();
-    app.timeline_hit.jump_pill_rect = None;
-    app.timeline_hit.completion_rect = None;
-    app.timeline_hit.toast_rects.clear();
-    app.timeline_hit.spans.clear();
+    let last_hit = std::mem::take(&mut app.timeline_hit);
 
     let t = app.theme.clone();
     render(
@@ -111,7 +101,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     } else {
         rows[1]
     };
-    draw_timeline(f, app, body);
+    draw_timeline(f, app, body, &last_hit);
     draw_queue(f, app, rows[2]);
     draw_activity(f, app, rows[3], show_sidebar);
     app.timeline_hit.activity_rect = rows[3].intersection(area);
@@ -126,6 +116,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_modal(f, app, area);
     }
 
+    replace_control_characters(f.buffer_mut());
     capture_screen_text(f.buffer_mut(), &mut app.last_screen_buf);
     if let Some(SelectionState::Screen {
         region,
@@ -149,7 +140,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         ConnectionStatus::Disconnected => ("●", t.error),
     };
     let right_text = format!("{} ", shorten_home(&app.cwd.to_string_lossy()));
-    let agent = app.agent_name();
+    let agent = one_line(&app.agent_name());
     let title_room = (area.width as usize)
         .saturating_sub(7 + 3 + agent.width() + 2 + right_text.width().min(40) + 2);
     let left = vec![
@@ -168,9 +159,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         Span::styled("  ", Style::default()),
         Span::styled(
             truncate_w(
-                &app.session_title
-                    .clone()
-                    .unwrap_or_else(|| "New session".to_string()),
+                app.session_title.as_deref().unwrap_or("New session"),
                 title_room.max(8),
             ),
             Style::default().fg(t.text_muted),
@@ -178,7 +167,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     ];
     let lw: usize = left.iter().map(|s| s.width()).sum();
     let avail = (area.width as usize).saturating_sub(lw + 1);
-    let right = truncate_w(&right_text, avail);
+    let right = truncate_start_w(&right_text, avail);
     let mut spans = left;
     let pad = (area.width as usize).saturating_sub(lw + right.width());
     spans.push(Span::raw(" ".repeat(pad)));
@@ -214,7 +203,7 @@ fn draw_queue(f: &mut Frame, app: &App, area: Rect) {
         && let Some(last) = lines.last_mut()
     {
         last.spans.push(Span::styled(
-            format!("  +{} more", app.queued.len() - area.height as usize + 1),
+            format!("  +{} more", app.queued.len() - area.height as usize),
             Style::default().fg(t.text_dim),
         ));
     }
@@ -225,7 +214,7 @@ fn activity_verb(app: &App) -> String {
     for item in app.timeline.iter().rev() {
         match item {
             TimelineItem::ToolCall(c) if c.is_running() => {
-                return truncate_w(&c.title.replace('\n', " "), 50);
+                return truncate_w(&c.title, 50);
             }
             TimelineItem::AssistantThought { .. } => return "Thinking".to_string(),
             TimelineItem::AssistantMessage { .. } => return "Writing".to_string(),
@@ -284,7 +273,11 @@ fn draw_activity(f: &mut Frame, app: &App, area: Rect, sidebar_visible: bool) {
             Style::default().fg(t.error),
         ));
     } else if let Some(d) = app.last_turn_duration {
-        let mut s = format!("✓ Done in {}", fmt_duration(d));
+        let mut s = if app.last_turn_cancelled {
+            format!("⊘ Interrupted after {}", fmt_turn_duration(d))
+        } else {
+            format!("✓ Done in {}", fmt_turn_duration(d))
+        };
         if let Some((tps, est)) = app.last_turn_tps {
             let prefix = if est { "~" } else { "" };
             s.push_str(&format!(" · {prefix}{tps:.1} tok/s"));
@@ -295,9 +288,18 @@ fn draw_activity(f: &mut Frame, app: &App, area: Rect, sidebar_visible: bool) {
         spans.push(Span::styled(s, Style::default().fg(t.text_dim)));
     }
     if !app.queued.is_empty() {
+        let when = if app.busy {
+            "after this turn"
+        } else {
+            match app.status {
+                ConnectionStatus::Disconnected => "after reconnecting",
+                ConnectionStatus::AuthRequired => "after login",
+                _ => "when the session is ready",
+            }
+        };
         spans.push(Span::styled(
             format!(
-                "  · {} queued, sent after this turn (↑ on empty input edits)",
+                "  · {} queued, sent {when} (↑ on empty input edits)",
                 app.queued.len()
             ),
             Style::default().fg(t.accent),
@@ -325,7 +327,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     if let Some(mode) = app.current_mode_label() {
         let color = t.mode_color(&app.current_mode_id().unwrap_or_default());
         left.push(Span::styled(
-            format!(" {mode} "),
+            format!(" {} ", one_line(&mode)),
             Style::default()
                 .fg(t.bg)
                 .bg(color)
@@ -334,11 +336,11 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         left.push(Span::raw(" "));
     }
     if let Some(m) = app.current_model_label() {
-        left.push(Span::styled(m, Style::default().fg(t.text)));
+        left.push(Span::styled(one_line(&m), Style::default().fg(t.text)));
     }
     if let Some(th) = app.thinking_option() {
         left.push(Span::styled(
-            format!(" · {}", th.display_value()),
+            format!(" · {}", one_line(&th.display_value())),
             Style::default().fg(t.text_muted),
         ));
     }
@@ -352,7 +354,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     }
     if let Some(c) = &u.cost {
         left.push(Span::styled(
-            format!(" · ${:.2}", c.amount),
+            format!(" · {}", fmt_cost(c)),
             Style::default().fg(t.text_muted),
         ));
     }
@@ -376,35 +378,178 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
 
 fn draw_toasts(f: &mut Frame, app: &App, area: Rect) -> Vec<Rect> {
     let t = &app.theme;
+    let bottom = area.y + area.height;
+    let max_text_w = area.width as usize * 7 / 10;
     let mut rects = Vec::new();
     let mut y = area.y + 1;
     for toast in app.toasts.iter().rev().take(3) {
-        let text = truncate_w(&toast.text, 60);
-        let w = (text.width() as u16 + 4).min(area.width);
+        let mut lines = plain_wrap(
+            toast.text.trim(),
+            max_text_w,
+            Style::default().fg(t.text),
+            vec![],
+            vec![],
+        );
+        if lines.len() > MAX_TOAST_LINES {
+            lines.truncate(MAX_TOAST_LINES);
+            lines[MAX_TOAST_LINES - 1].push_span("…");
+        }
+        let text_w = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
+        let w = (text_w + 4).min(area.width);
+        let h = (lines.len() as u16 + 2).min(bottom.saturating_sub(y));
+        if h < 3 {
+            break;
+        }
         let r = Rect {
             x: area.x + area.width.saturating_sub(w + 1),
             y,
             width: w,
-            height: 3,
+            height: h,
         };
-        if r.y + r.height > area.y + area.height {
-            break;
-        }
         let color = if toast.is_error { t.error } else { t.primary };
         rects.push(r.intersection(f.area()));
         render(f, Clear, r);
         render(
             f,
-            Paragraph::new(Span::styled(text, Style::default().fg(t.text))).block(
+            Paragraph::new(lines).block(
                 Block::default()
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
                     .border_style(Style::default().fg(color))
-                    .style(Style::default().bg(t.surface)),
+                    .style(Style::default().bg(t.surface))
+                    .padding(Padding::horizontal(1)),
             ),
             r,
         );
-        y += 3;
+        y += h;
     }
     rects
+}
+
+/// The last defence against text that would move the cursor or run an escape sequence: ratatui
+/// passes control characters on to the terminal.
+fn replace_control_characters(buf: &mut Buffer) {
+    for cell in &mut buf.content {
+        if cell.symbol().chars().any(char::is_control) {
+            let replacement = if cell.symbol() == "\t" { " " } else { "�" };
+            cell.set_symbol(replacement);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acp::types::{Cost, PlanEntry};
+    use crate::test_support::{screen, test_app};
+
+    #[test]
+    fn control_characters_never_reach_the_terminal() {
+        let evil = "a\x1b[2Jb\x07c\td\re\u{9b}2Jf\x1b]0;pwn\x07g";
+        let mut app = test_app();
+        app.session_title = Some(evil.into());
+        app.composer.set_text(evil);
+        app.queued.push_back(evil.into());
+        app.info(evil);
+        app.error(evil);
+        app.toast(evil, true);
+        for row in screen(&mut app, 140, 40) {
+            assert!(!row.chars().any(char::is_control), "{row:?}");
+        }
+    }
+
+    #[test]
+    fn queue_counts_hidden_messages_and_says_what_it_waits_for() {
+        let mut app = test_app();
+        app.queued.extend((0..5).map(|i| format!("queued-{i}")));
+        app.busy = true;
+        let text = screen(&mut app, 140, 30).join("\n");
+        assert!(text.contains("queued-2") && !text.contains("queued-3"));
+        assert!(text.contains("+2 more"));
+        assert!(text.contains("5 queued, sent after this turn"));
+
+        app.busy = false;
+        app.status = ConnectionStatus::Disconnected;
+        let text = screen(&mut app, 140, 30).join("\n");
+        assert!(text.contains("5 queued, sent after reconnecting"));
+    }
+
+    #[test]
+    fn activity_line_tells_how_the_last_turn_ended() {
+        let mut app = test_app();
+        app.status = ConnectionStatus::Connected;
+        app.last_turn_duration = Some(Duration::from_millis(320));
+        assert!(
+            screen(&mut app, 100, 20)
+                .join("\n")
+                .contains("✓ Done in 320ms")
+        );
+        app.last_turn_cancelled = true;
+        let text = screen(&mut app, 100, 20).join("\n");
+        assert!(text.contains("⊘ Interrupted after 320ms") && !text.contains("Done"));
+    }
+
+    #[test]
+    fn cost_shows_its_currency_everywhere() {
+        let mut app = test_app();
+        app.usage.cost = Some(Cost {
+            amount: 1.5,
+            currency: "EUR".into(),
+        });
+        let text = screen(&mut app, 120, 30).join("\n");
+        assert_eq!(text.matches("1.50 EUR").count(), 2);
+        assert!(!text.contains('$'));
+    }
+
+    #[test]
+    fn toasts_wrap_instead_of_hiding_the_cause() {
+        let mut app = test_app();
+        let error = format!("Export failed: {} permission denied", "/some/dir".repeat(9));
+        app.toast(error, true);
+        app.toast("second", false);
+        let rows = screen(&mut app, 120, 30);
+        assert!(rows.iter().any(|r| r.contains("permission denied")));
+        let [first, second] = app.timeline_hit.toast_rects[..] else {
+            panic!("both toasts are visible");
+        };
+        assert_eq!(first.y + first.height, second.y);
+        assert!(second.height > 3);
+    }
+
+    #[test]
+    fn long_plan_leaves_room_for_other_sections_and_paths_keep_the_file_name() {
+        let mut app = test_app();
+        app.plan = (0..30)
+            .map(|i| PlanEntry {
+                content: format!("todo-{i}."),
+                status: match i {
+                    0..12 => "completed",
+                    12 => "in_progress",
+                    _ => "pending",
+                }
+                .into(),
+            })
+            .collect();
+        let path = "src/some/very/long/directory/name/of/things/file.rs";
+        app.session_id = Some("s".into());
+        app.replaying = true;
+        app.apply_session_update(
+            serde_json::from_value(serde_json::json!({
+                "sessionId": "s",
+                "update": {
+                    "sessionUpdate": "tool_call", "toolCallId": "t", "title": "Edit", "status": "completed",
+                    "content": [{ "type": "diff", "path": path, "oldText": "a\n", "newText": "b\nc\nd\n" }],
+                },
+            }))
+            .unwrap(),
+        );
+        let text = screen(&mut app, 120, 30).join("\n");
+        assert!(text.contains("todo-12.") && text.contains("todo-13."));
+        assert!(text.contains(" more"), "{text}");
+        assert!(text.contains("MODIFIED FILES"));
+        assert!(text.contains("things/file.rs +3 -1"), "{text}");
+
+        let all = screen(&mut app, 120, 60).join("\n");
+        assert!(all.contains("todo-0.") && all.contains("todo-29."));
+    }
 }

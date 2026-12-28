@@ -55,7 +55,6 @@ impl App {
             .turn_started
             .take()
             .map(|t| now.saturating_duration_since(t));
-        self.last_turn_duration = turn_duration;
         let gen_duration = self.turn_gen.finish(now);
         let chunk_count = self.turn_gen.chunk_count;
         let streamed_chars = self.turn_gen.streamed_chars;
@@ -63,6 +62,8 @@ impl App {
             Ok(r) => r.stop_reason == "cancelled",
             Err(_) => self.cancel_requested,
         };
+        self.last_turn_cancelled = cancelled;
+        self.last_turn_duration = turn_duration.filter(|_| cancelled || result.is_ok());
         let mut turn_usage: Option<Usage> = None;
         let mut had_ok = false;
         match result {
@@ -418,7 +419,8 @@ pub fn compute_turn_tps(
     usage: Option<&Usage>,
 ) -> Option<(f64, bool)> {
     let secs = gen_duration.as_secs_f64();
-    if secs < 0.02 || (chunk_count <= 1 && secs < 0.05) {
+    // A reply that arrives in one burst says nothing about the generation speed.
+    if secs < 0.5 {
         return None;
     }
     if let Some(out) = usage.map(|u| u.output_tokens).filter(|&t| t > 0) {

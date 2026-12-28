@@ -817,7 +817,6 @@ fn generation_only_tps_excludes_ttft_and_tool_waits_and_renders_per_task() {
         total_tokens: 500,
         input_tokens: 410,
         output_tokens: 90,
-        ..Default::default()
     };
     let (tps, estimated) = compute_turn_tps(
         gen_dur,
@@ -837,7 +836,9 @@ fn generation_only_tps_excludes_ttft_and_tool_waits_and_renders_per_task() {
     assert!((est_tps - 50.0).abs() < 0.01);
 
     // Sub-20ms IPC bursts do not produce bogus huge TPS values.
+    // A burst has no meaningful rate.
     assert!(compute_turn_tps(Duration::from_millis(5), 1, 100, Some(&usage)).is_none());
+    assert!(compute_turn_tps(Duration::from_millis(300), 9, 9000, Some(&usage)).is_none());
 
     // End-of-task TurnSummary renders in the timeline and persists across subsequent tasks.
     let mut app = test_app();

@@ -30,6 +30,17 @@ impl App {
         self.selection_dragging = false;
     }
 
+    fn timeline_selection(&self, anchor: TimelinePos, focus: TimelinePos) -> String {
+        let first = anchor.line.min(focus.line);
+        let last = anchor.line.max(focus.line);
+        let lines = crate::ui::render::timeline_text(self, first..last + 1);
+        let relative = |pos: TimelinePos| TimelinePos {
+            line: pos.line - first,
+            ..pos
+        };
+        extract_timeline_selection(&lines, relative(anchor), relative(focus))
+    }
+
     pub fn selected_text(&self) -> Option<String> {
         let sel = self.selection.as_ref()?;
         let text = match sel {
@@ -37,7 +48,7 @@ impl App {
                 if anchor == focus {
                     return None;
                 }
-                extract_timeline_selection(&self.last_timeline_lines, *anchor, *focus)
+                self.timeline_selection(*anchor, *focus)
             }
             SelectionState::Screen {
                 region,
@@ -105,7 +116,7 @@ impl App {
                     }
                     return;
                 }
-                if contains(self.timeline_hit.view_rect) && !self.last_timeline_lines.is_empty() {
+                if contains(self.timeline_hit.view_rect) && self.last_total_lines > 0 {
                     let pos = self.timeline_pos_from_mouse(ev.column, ev.row);
                     let pending_toggle = self
                         .timeline_hit
@@ -200,7 +211,7 @@ impl App {
                 self.selection_dragging = false;
                 self.dirty = true;
 
-                let computed_timeline_focus = (!self.last_timeline_lines.is_empty())
+                let computed_timeline_focus = (self.last_total_lines > 0)
                     .then(|| self.timeline_pos_from_mouse(ev.column, ev.row));
                 let mut toggle_target: Option<(usize, Option<usize>)> = None;
                 let mut copied_text: Option<String> = None;
@@ -223,11 +234,7 @@ impl App {
                         *pending_toggle = None;
 
                         if start_pos != end_pos {
-                            let text = extract_timeline_selection(
-                                &self.last_timeline_lines,
-                                start_pos,
-                                end_pos,
-                            );
+                            let text = self.timeline_selection(start_pos, end_pos);
                             if !text.is_empty() {
                                 copied_text = Some(text);
                             } else {

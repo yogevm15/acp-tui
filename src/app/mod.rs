@@ -128,7 +128,23 @@ pub enum AppMsg {
     Error(String),
 }
 
-pub type RenderCacheEntry = (u64, u16, u64, bool, Vec<Line<'static>>, bool);
+/// Everything the look of a timeline item depends on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderKey {
+    pub rev: u64,
+    pub width: u16,
+    pub epoch: u64,
+    pub expanded: bool,
+    pub live_thought: bool,
+}
+
+/// A rendered timeline item.
+#[derive(Debug)]
+pub struct RenderCacheEntry {
+    pub key: RenderKey,
+    pub lines: Vec<Line<'static>>,
+    pub expandable: bool,
+}
 
 pub struct App {
     pub theme: Theme,
@@ -192,6 +208,7 @@ pub struct App {
     pub last_turn_duration: Option<Duration>,
     pub turn_gen: TurnGenTracker,
     pub last_turn_tps: Option<(f64, bool)>,
+    pub last_turn_cancelled: bool,
     pub cancel_requested: bool,
     pub auth_retry_prompt: Option<String>,
     pub pending_rewind_context: Option<String>,
@@ -215,7 +232,6 @@ pub struct App {
     pub scroll_from_bottom: usize,
     pub last_total_lines: usize,
     pub last_timeline_height: usize,
-    pub last_timeline_lines: Vec<String>,
     pub last_screen_buf: ScreenTextBuffer,
     pub selection: Option<SelectionState>,
     pub selection_dragging: bool,
@@ -322,6 +338,7 @@ impl App {
             last_turn_duration: None,
             turn_gen: TurnGenTracker::default(),
             last_turn_tps: None,
+            last_turn_cancelled: false,
             cancel_requested: false,
             auth_retry_prompt: None,
             pending_rewind_context: None,
@@ -341,7 +358,6 @@ impl App {
             scroll_from_bottom: 0,
             last_total_lines: 0,
             last_timeline_height: 20,
-            last_timeline_lines: Vec::new(),
             last_screen_buf: ScreenTextBuffer::default(),
             selection: None,
             selection_dragging: false,
@@ -482,30 +498,6 @@ impl App {
         self.dirty = true;
     }
 
-    /// Keeps the text the user is reading in place when the height of other items changes.
-    pub fn keep_timeline_position(&mut self) {
-        if self.scroll_from_bottom == 0 || self.pending_timeline_anchor.is_some() {
-            return;
-        }
-        let TimelineHitMap {
-            spans,
-            visible_start,
-            ..
-        } = &self.timeline_hit;
-        let top = *visible_start;
-        let bottom = top + self.last_timeline_height;
-        let item = spans
-            .iter()
-            .find(|s| (top..bottom).contains(&s.start_line))
-            .or_else(|| spans.iter().find(|s| s.end_line > top));
-        self.pending_timeline_anchor = item.map(|s| TimelineScrollAnchor {
-            item_idx: s.item_idx,
-            expanding: false,
-            old_start: top,
-            old_item_start: s.start_line,
-        });
-    }
-
     fn active_step_index(&self) -> Option<usize> {
         if !self.busy {
             return None;
@@ -547,12 +539,12 @@ impl App {
         self.item_expanded.clear();
         self.render_cache.clear();
         self.timeline_hit.spans.clear();
-        self.last_timeline_lines.clear();
         self.clear_selection();
         self.pending_timeline_anchor = None;
         self.tool_index.clear();
         self.terminal_owner.clear();
         self.scroll_from_bottom = 0;
+        self.last_total_lines = 0;
     }
 
     fn reset_session_state(&mut self, clear_timeline: bool) {
@@ -621,7 +613,6 @@ impl App {
             );
             return;
         }
-        self.keep_timeline_position();
         self.show_sidebar = !self.show_sidebar;
         if matches!(self.selection, Some(SelectionState::Screen { .. })) {
             self.clear_selection();
@@ -631,7 +622,6 @@ impl App {
     }
 
     fn toggle_thoughts(&mut self) {
-        self.keep_timeline_position();
         self.show_thoughts = !self.show_thoughts;
         for (item, exp) in self.timeline.iter().zip(self.item_expanded.iter_mut()) {
             if matches!(item, TimelineItem::AssistantThought { .. }) {
@@ -652,7 +642,6 @@ impl App {
     }
 
     fn toggle_expand(&mut self) {
-        self.keep_timeline_position();
         self.expand_tools = !self.expand_tools;
         for (item, exp) in self.timeline.iter().zip(self.item_expanded.iter_mut()) {
             if matches!(
@@ -692,8 +681,7 @@ impl App {
     pub fn tick(&mut self) {
         self.spinner_frame = self.spinner_frame.wrapping_add(1);
         let before = self.toasts.len();
-        self.toasts
-            .retain(|t| t.created_at.elapsed() < Duration::from_millis(3500));
+        self.toasts.retain(|t| !t.is_expired());
         if before != self.toasts.len() {
             self.dirty = true;
         }

@@ -1,6 +1,8 @@
 //! Formatting, truncation and wrapping helpers.
 
 use super::*;
+use crate::acp::types::Cost;
+use crate::ui::cells::{graphemes, width};
 
 pub fn fmt_duration(d: Duration) -> String {
     let secs = d.as_secs();
@@ -10,6 +12,23 @@ pub fn fmt_duration(d: Duration) -> String {
         format!("{}m {:02}s", secs / 60, secs % 60)
     } else {
         format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+/// How long a finished turn took; most quick ones need less than a second.
+pub(super) fn fmt_turn_duration(d: Duration) -> String {
+    if d.as_secs() == 0 {
+        format!("{}ms", d.as_millis())
+    } else {
+        fmt_duration(d)
+    }
+}
+
+pub(super) fn fmt_cost(cost: &Cost) -> String {
+    if cost.currency == "USD" {
+        format!("${:.2}", cost.amount)
+    } else {
+        one_line(&format!("{:.2} {}", cost.amount, cost.currency))
     }
 }
 
@@ -35,22 +54,55 @@ pub(super) fn shorten_home(p: &str) -> String {
     p.to_string()
 }
 
+/// Untrusted text for a place with a single row.
+pub(super) fn one_line(s: &str) -> String {
+    strip_ansi(s).replace(['\n', '\t'], " ")
+}
+
+/// Makes control characters visible, for text the user has to judge before it is executed.
+pub(super) fn show_controls(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\n' | '\t' => c,
+            '\0'..='\x1f' => char::from_u32(0x2400 + c as u32).unwrap_or('�'),
+            '\x7f'..='\u{9f}' => '�',
+            _ => c,
+        })
+        .collect()
+}
+
+/// `s` on one line, cut at the end to fit into `max` cells.
 pub fn truncate_w(s: &str, max: usize) -> String {
-    if UnicodeWidthStr::width(s) <= max {
-        return s.to_string();
+    let s = one_line(s);
+    if width(&s) <= max {
+        return s;
     }
-    let mut out = String::new();
-    let mut w = 0;
-    for ch in s.chars() {
-        let cw = ch.width().unwrap_or(0);
-        if w + cw + 1 > max {
-            break;
-        }
-        out.push(ch);
-        w += cw;
+    if max == 0 {
+        return String::new();
     }
-    out.push('…');
-    out
+    let mut used = 0;
+    let end = graphemes(&s).find_map(|(i, _, w)| {
+        used += w;
+        (used >= max).then_some(i)
+    });
+    format!("{}…", &s[..end.unwrap_or(s.len())])
+}
+
+/// Like [`truncate_w`], but cut at the start: the end of a path tells files apart.
+pub(super) fn truncate_start_w(s: &str, max: usize) -> String {
+    let s = one_line(s);
+    if width(&s) <= max {
+        return s;
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let mut used = 0;
+    let start = graphemes(&s).rev().find_map(|(i, g, w)| {
+        used += w;
+        (used >= max).then_some(i + g.len())
+    });
+    format!("…{}", &s[start.unwrap_or(0)..])
 }
 
 pub(super) fn pad_bg(mut line: Line<'static>, width: usize, bg: Color) -> Line<'static> {
@@ -67,6 +119,7 @@ pub(super) fn pad_bg(mut line: Line<'static>, width: usize, bg: Color) -> Line<'
     line
 }
 
+/// Wraps untrusted text as it is, with `first` before its first row and `cont` before the others.
 pub(super) fn plain_wrap(
     text: &str,
     width: usize,
@@ -74,23 +127,18 @@ pub(super) fn plain_wrap(
     first: Vec<Span<'static>>,
     cont: Vec<Span<'static>>,
 ) -> Vec<Line<'static>> {
-    let mut out = Vec::new();
-    let mut first_line = true;
-    for raw in text.split('\n') {
-        let pre = if first_line {
-            first.clone()
-        } else {
-            cont.clone()
-        };
-        first_line = false;
-        out.extend(wrap_styled_spans(
-            vec![Span::styled(raw.to_string(), style)],
-            width,
-            pre,
-            cont.clone(),
-        ));
-    }
-    out
+    let mut first = Some(first);
+    strip_ansi(text)
+        .split('\n')
+        .flat_map(|raw| {
+            wrap_styled_spans(
+                vec![Span::styled(raw.to_string(), style)],
+                width,
+                first.take().unwrap_or_else(|| cont.clone()),
+                cont.clone(),
+            )
+        })
+        .collect()
 }
 
 pub(super) fn prefix_lines(
@@ -156,4 +204,41 @@ pub(super) fn strip_fence(text: &str) -> Option<&str> {
     let after_open = trimmed.find('\n')? + 1;
     let close = trimmed.rfind('\n')?;
     (close >= after_open).then(|| &trimmed[after_open..close])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncates_by_cluster_at_either_end() {
+        assert_eq!(truncate_w("日本語", 6), "日本語");
+        assert_eq!(truncate_w("日本語", 5), "日本…");
+        assert_eq!(truncate_w("日本語", 4), "日…");
+        assert_eq!(truncate_w("a❤️b", 3), "a…");
+        assert_eq!(truncate_w("abc", 0), "");
+        assert_eq!(truncate_w("a\x1b[31mb\tc\nd", 9), "ab  c d");
+        assert_eq!(truncate_start_w("src/dir/file.rs", 12), "…dir/file.rs");
+        assert_eq!(truncate_start_w("日本語", 5), "…本語");
+        assert_eq!(truncate_start_w("abc", 1), "…");
+    }
+
+    #[test]
+    fn formats_cost_and_turn_duration() {
+        let cost = |currency: &str| {
+            fmt_cost(&Cost {
+                amount: 1.5,
+                currency: currency.into(),
+            })
+        };
+        assert_eq!(cost("USD"), "$1.50");
+        assert_eq!(cost("EUR"), "1.50 EUR");
+        assert_eq!(fmt_turn_duration(Duration::from_millis(250)), "250ms");
+        assert_eq!(fmt_turn_duration(Duration::from_millis(61_500)), "1m 01s");
+    }
+
+    #[test]
+    fn control_characters_can_be_made_visible() {
+        assert_eq!(show_controls("rm x\r\x1b[2Kls\n\u{9b}"), "rm x␍␛[2Kls\n�");
+    }
 }

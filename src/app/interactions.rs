@@ -117,6 +117,7 @@ impl App {
                 pending: p,
                 selected,
                 diff_scroll: 0,
+                detail: None,
             }));
         } else if let Some(e) = self.elicitation_queue.pop_front() {
             self.modal = Some(ActiveModal::Elicitation(ElicitationModalState {
