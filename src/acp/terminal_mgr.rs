@@ -274,12 +274,10 @@ impl TerminalManager {
             terminal.exit.send_replace(Some(to_exit_status(status)));
             let _ = snapshot_tx.send(terminal.snapshot());
 
-            // Background processes outlive the command until the agent kills or releases it.
-            if !killed && !reader.is_finished() {
-                tokio::select! {
-                    _ = &mut reader => {}
-                    _ = &mut kill_rx => process::kill_leftover_group(pid),
-                }
+            // Background jobs outlive the command until the agent is done with the terminal.
+            if !killed && process::has_leftover_group(pid) {
+                let _ = kill_rx.await;
+                process::hang_up_leftover_group(pid);
             }
         });
 
@@ -440,29 +438,32 @@ mod tests {
         assert_eq!(b.tail(), "xyxy");
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn exit_is_reported_while_a_background_child_holds_the_pipe() {
+    async fn background_jobs_do_not_delay_the_exit_and_end_with_the_terminal() {
         let (mgr, _rx) = manager();
-        let id = create(&mgr, "sleep 30 & echo $!; exit 3", None);
+        let script = "sleep 30 & echo $!; nohup sleep 2 >/dev/null 2>&1 & echo $!; exit 3";
+        let id = create(&mgr, script, None);
         assert_eq!(wait(&mgr, &id).await.exit_code, Some(3));
-        let out = mgr.output(&id).unwrap();
-        let pid = out.output.trim().to_string();
+        let out = mgr.output(&id).unwrap().output;
+        let running = |pid: &str| {
+            // A zombie waiting for init no longer runs.
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "))
+        };
+        let (job, daemon) = out.trim().split_once('\n').unwrap();
+        assert!(running(job) && running(daemon));
 
-        // Releasing the terminal also ends what it left running.
         mgr.release(&id).unwrap();
         assert!(mgr.output(&id).is_err());
-        let gone = async {
-            // Dead or a zombie waiting for init: either way it no longer runs.
-            while std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                .is_ok_and(|s| !s.contains(") Z "))
-            {
+        let ended = async {
+            while running(job) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
-        tokio::time::timeout(Duration::from_secs(3), gone)
+        tokio::time::timeout(Duration::from_secs(1), ended)
             .await
-            .expect("background child survived release");
+            .expect("the background job survived the release");
+        assert!(running(daemon), "nohup is respected");
     }
 
     #[cfg(unix)]
