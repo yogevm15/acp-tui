@@ -17,7 +17,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-/// Output kept when the agent does not send `outputByteLimit`.
+/// Output kept when the agent does not send `outputByteLimit`, or sends 0.
 const DEFAULT_OUTPUT_BYTE_LIMIT: usize = 1024 * 1024;
 /// Extra bytes buffered beyond the limit, so that trimming is not needed on every read.
 const TRIM_SLACK: usize = 256 * 1024;
@@ -233,7 +233,9 @@ impl TerminalManager {
             command,
             cwd: cwd.to_string_lossy().into_owned(),
             output: Mutex::new(OutputBuffer::new(
-                req.output_byte_limit.unwrap_or(DEFAULT_OUTPUT_BYTE_LIMIT),
+                req.output_byte_limit
+                    .filter(|&limit| limit > 0)
+                    .unwrap_or(DEFAULT_OUTPUT_BYTE_LIMIT),
             )),
             exit: watch::Sender::new(None),
             kill: Mutex::new(Some(kill_tx)),
@@ -477,6 +479,15 @@ mod tests {
         assert_eq!(status.signal.as_deref(), Some("SIGKILL"));
         // The terminal stays readable until it is released.
         assert_eq!(mgr.output(&id).unwrap().output, "up\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_output_limit_of_zero_means_the_default() {
+        let (mgr, _rx) = manager();
+        let id = create(&mgr, "echo out", Some(0));
+        wait(&mgr, &id).await;
+        assert_eq!(mgr.output(&id).unwrap().output, "out\n");
     }
 
     #[cfg(unix)]
