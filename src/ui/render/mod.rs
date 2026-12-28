@@ -113,13 +113,15 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if app.completion.is_some() && app.modal.is_none() {
         app.timeline_hit.completion_rect = draw_completion(f, app, rows[4]);
     }
+    // Without the toasts, as they must not end a selection that they cover: copying shows one.
+    capture_screen(f, app);
     app.timeline_hit.toast_rects = draw_toasts(f, app, rows[1]);
     if app.modal.is_some() {
         draw_modal(f, app, area);
+        capture_screen(f, app);
     }
-
     replace_control_characters(f.buffer_mut());
-    app.last_screen_buf.clone_from(f.buffer_mut());
+
     app.clear_changed_selection(selected.as_deref());
     if let Some(SelectionState::Screen {
         region,
@@ -130,6 +132,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     {
         highlight_screen_selection(f.buffer_mut(), *region, *anchor, *focus, t.selection_bg);
     }
+}
+
+/// Keeps what was drawn so far as the source for selected text.
+fn capture_screen(f: &mut Frame, app: &mut App) {
+    replace_control_characters(f.buffer_mut());
+    app.last_screen_buf.clone_from(f.buffer_mut());
 }
 
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {

@@ -349,6 +349,22 @@ mod tests {
     }
 
     #[test]
+    fn a_selection_in_the_sidebar_survives_its_toast_and_ends_when_the_window_shrinks() {
+        let mut app = test_app();
+        let (col, row) = find(&screen(&mut app, 140, 30), "SESSION");
+        assert!(col > 100, "in the sidebar");
+        drag(&mut app, (col + 4, row), (col + 10, row + 3));
+        let text = copied(&mut app).unwrap();
+        let shown = screen(&mut app, 140, 30).join("\n");
+        assert!(shown.contains("Copied to clipboard"));
+        screen(&mut app, 140, 30);
+        assert_eq!(app.selected_text(), Some(text));
+
+        draw(&mut app);
+        assert!(app.selection.is_none());
+    }
+
+    #[test]
     fn esc_answers_a_request_that_arrives_while_text_is_selected() {
         let mut app = test_app();
         type_text(&mut app, "draft");

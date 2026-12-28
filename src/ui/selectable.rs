@@ -121,7 +121,12 @@ pub fn selected_rows(
         (focus, anchor)
     };
     region.rows().filter_map(move |row| {
-        let left = if row.y == first.1 { first.0 } else { row.x };
+        // The screen may have become narrower since the selection was made.
+        let left = if row.y == first.1 {
+            first.0.min(row.right())
+        } else {
+            row.x
+        };
         let right = if row.y == last.1 {
             row.right().min(last.0 + 1)
         } else {
