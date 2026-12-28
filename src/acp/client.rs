@@ -716,7 +716,9 @@ impl AcpClientHandle {
     /// Kills the terminals, asks the agent to exit and kills it if it does not.
     pub async fn shutdown(&self) {
         self.inner.terminal_mgr.shutdown_all().await;
-        let Some(mut child) = self.inner.child.lock().await.take() else {
+        // Held to the end, so that a second caller also waits until the agent is gone.
+        let mut slot = self.inner.child.lock().await;
+        let Some(mut child) = slot.take() else {
             return;
         };
         let pid = child.id();

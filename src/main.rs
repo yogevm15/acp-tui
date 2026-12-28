@@ -122,7 +122,8 @@ fn list_agents(config: &AcpConfig) {
     }
 }
 
-/// Runs an interactive command (such as a login flow) while the TUI is suspended.
+/// Runs an interactive command (such as a login flow) while the TUI is suspended. The command is
+/// killed if the future is dropped.
 async fn run_external(cmd: &ExternalTerminalCommand) -> (bool, String) {
     // With a handler installed, Ctrl+C ends only the command and not the TUI that waits for it.
     #[cfg(unix)]
@@ -137,6 +138,7 @@ async fn run_external(cmd: &ExternalTerminalCommand) -> (bool, String) {
         .args(&cmd.args)
         .envs(&cmd.env)
         .current_dir(&cmd.cwd)
+        .kill_on_drop(true)
         .status()
         .await;
     match status {
@@ -227,7 +229,10 @@ async fn run_app(
         if let Some(ext) = app.pending_external.take() {
             drop(events);
             leave_tui(keyboard_enhanced);
-            let (ok, detail) = run_external(&ext).await;
+            let (ok, detail) = tokio::select! {
+                result = run_external(&ext) => result,
+                _ = &mut shutdown => break,
+            };
             enter_tui(keyboard_enhanced)?;
             terminal.clear()?;
             events = EventStream::new();
@@ -270,8 +275,15 @@ async fn run_app(
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(run());
+    // Dropping the runtime would wait for file operations that may never end, like reading a pipe.
+    runtime.shutdown_background();
+    result
+}
+
+async fn run() -> Result<()> {
     let cli = Cli::parse();
     let config = load_agents(cli.acp_json.as_deref())?;
     if let Some(CliSubcommand::Agents) = &cli.subcommand {
@@ -355,14 +367,7 @@ async fn main() -> Result<()> {
     .await;
     leave_tui(keyboard_enhanced);
 
-    if let Some(client) = app.client.clone() {
-        if app.busy
-            && let Some(sid) = &app.session_id
-        {
-            let _ = client.cancel(sid);
-        }
-        let _ = tokio::time::timeout(Duration::from_secs(4), client.shutdown()).await;
-    }
+    let _ = tokio::time::timeout(Duration::from_secs(4), app.shutdown()).await;
     if let Ok(panics) = TASK_PANICS.lock() {
         for p in panics.iter() {
             let _ = writeln!(std::io::stderr(), "background task panicked: {p}");

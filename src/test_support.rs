@@ -113,10 +113,8 @@ impl Harness {
         }
     }
 
-    pub async fn shutdown(self) {
-        if let Some(client) = &self.app.client {
-            client.shutdown().await;
-        }
+    pub async fn shutdown(mut self) {
+        self.app.shutdown().await;
     }
 }
 

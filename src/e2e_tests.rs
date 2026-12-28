@@ -5,6 +5,7 @@ use crate::config::AppStateStore;
 use crate::state::{ActiveModal, CompletionPopupKind, ConnectionStatus, TimelineItem};
 use crate::test_support::*;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::time::{Duration, Instant};
 
 fn harness(flags: &[&str]) -> Harness {
     Harness::new(&repo_dir(), null_store(), mock_profile(flags))
@@ -457,11 +458,10 @@ async fn mode_and_model_survive_rewind_and_restart() {
     h.shutdown().await;
 }
 
+/// Starts a wrapped agent that never answers. Returns its `/proc/<pid>/stat`.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
-async fn switching_away_stops_a_wrapped_agent_that_never_answers() {
-    let dir = tempfile::tempdir().unwrap();
-    let pid_file = dir.path().join("pid");
+async fn start_silent_agent(dir: &std::path::Path) -> (Harness, String) {
+    let pid_file = dir.join("pid");
     let mut silent = mock_profile(&[]);
     silent.id = "silent".into();
     silent.command = "/bin/sh".into();
@@ -478,16 +478,46 @@ async fn switching_away_stops_a_wrapped_agent_that_never_answers() {
     })
     .await;
     let pid = std::fs::read_to_string(&pid_file).unwrap();
-    let stat = format!("/proc/{}/stat", pid.trim());
+    (h, format!("/proc/{}/stat", pid.trim()))
+}
+
+#[cfg(unix)]
+fn is_running(stat: &str) -> bool {
+    std::fs::read_to_string(stat).is_ok_and(|s| !s.contains(") Z "))
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn switching_away_stops_a_wrapped_agent_that_never_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut h, stat) = start_silent_agent(dir.path()).await;
     h.app.switch_agent("mock");
-    h.pump("the old agent to stop", |_| {
-        !std::fs::read_to_string(&stat).is_ok_and(|s| !s.contains(") Z "))
-    })
-    .await;
+    h.pump("the old agent to stop", |_| !is_running(&stat))
+        .await;
     assert_eq!(h.app.profile.id, "mock");
     if python_available() {
         h.pump("the other agent", ready).await;
         assert!(errors(&h.app).is_empty());
     }
     h.shutdown().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn quitting_stops_agents_that_are_starting_or_were_just_replaced() {
+    for switch in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, stat) = start_silent_agent(dir.path()).await;
+        assert!(is_running(&stat));
+        if switch {
+            h.app.switch_agent("mock");
+        }
+        h.shutdown().await;
+        // The process got its signal, but may need a moment to end.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while is_running(&stat) {
+            assert!(Instant::now() < deadline, "after a switch: {switch}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
 }

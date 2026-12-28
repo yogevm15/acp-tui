@@ -47,6 +47,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::task::JoinSet;
 use undo_log::UndoLog;
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -163,6 +164,8 @@ pub struct App {
     pub client: Option<AcpClientHandle>,
     /// The agent that was started last, until it answered `initialize`.
     starting_client: Option<AcpClientHandle>,
+    /// Agents that are being shut down in the background.
+    closing: JoinSet<()>,
     pub init: Option<InitializeResponse>,
     pub status: ConnectionStatus,
     pub connect_generation: u64,
@@ -301,6 +304,7 @@ impl App {
             initial_prompt: init.initial_prompt,
             client: None,
             starting_client: None,
+            closing: JoinSet::new(),
             init: None,
             status: ConnectionStatus::Connecting,
             connect_generation: 0,

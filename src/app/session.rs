@@ -264,19 +264,30 @@ impl App {
             .into_iter()
             .flatten()
         {
-            tokio::spawn(async move { client.shutdown().await });
+            self.closing.spawn(async move { client.shutdown().await });
         }
+    }
+
+    /// Stops every agent process, including one that is still starting or was just replaced.
+    pub async fn shutdown(&mut self) {
+        if self.busy
+            && let (Some(client), Some(sid)) = (&self.client, &self.session_id)
+        {
+            let _ = client.cancel(sid);
+        }
+        self.disconnect();
+        while self.closing.join_next().await.is_some() {}
     }
 
     pub(super) fn on_connected(&mut self, client: AcpClientHandle, init: InitializeResponse) {
         self.starting_client = None;
         if let Some(reason) = client.closed_reason() {
-            tokio::spawn(async move { client.shutdown().await });
+            self.closing.spawn(async move { client.shutdown().await });
             self.on_connect_failed(&reason);
             return;
         }
         if init.protocol_version != PROTOCOL_VERSION {
-            tokio::spawn(async move { client.shutdown().await });
+            self.closing.spawn(async move { client.shutdown().await });
             self.on_connect_failed(&format!(
                 "it speaks ACP version {}, but acp-tui supports version {PROTOCOL_VERSION}",
                 init.protocol_version
