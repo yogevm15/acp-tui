@@ -11,7 +11,7 @@ use crate::acp::client::RpcDirection;
 use crate::acp::terminal_mgr::TerminalSnapshot;
 use crate::app::{App, short_id};
 use crate::state::*;
-use crate::ui::composer::Composer;
+use crate::ui::composer::WrappedInput;
 use crate::ui::markdown::{render_markdown, render_unified_diff, strip_ansi, wrap_styled_spans};
 use crate::ui::theme::Theme;
 use composer::*;
@@ -75,8 +75,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     );
 
     let composer_inner_w = area.width.saturating_sub(4).max(10) as usize;
-    let (comp_rows, comp_cursor) = wrap_composer(&app.composer, composer_inner_w, &t);
-    let comp_h = (comp_rows.len().clamp(1, 10) as u16) + 2;
+    let input = app.composer.wrap(composer_inner_w);
+    let comp_h = (input.rows.len().clamp(1, 10) as u16) + 2;
 
     let queue_h = app.queued.len().min(3) as u16;
     let rows = Layout::default()
@@ -108,7 +108,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_queue(f, app, rows[2]);
     draw_activity(f, app, rows[3], show_sidebar);
     app.timeline_hit.activity_rect = rows[3].intersection(area);
-    draw_composer(f, app, rows[4], &comp_rows, comp_cursor);
+    draw_composer(f, app, rows[4], &input);
     draw_footer(f, app, rows[5]);
 
     if app.completion.is_some() && app.modal.is_none() {
