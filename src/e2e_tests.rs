@@ -521,3 +521,18 @@ async fn quitting_stops_agents_that_are_starting_or_were_just_replaced() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_does_not_wait_for_a_setting_of_the_old_session() {
+    let Some(mut h) = connected(&["--fork", "--slow-mode"]).await else {
+        return;
+    };
+    h.app.apply_mode("plan");
+    h.app.fork_session();
+    h.pump("the fork", |a| sid(a) == "s2" && !a.opening).await;
+    submit(&mut h.app, "burst 1");
+    submit(&mut h.app, "burst 2");
+    h.pump("the queued message", |a| !a.busy && a.queued.is_empty())
+        .await;
+    h.shutdown().await;
+}

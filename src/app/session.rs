@@ -435,6 +435,8 @@ impl App {
             self.reset_session_state(self.session_id.is_some());
         }
         self.session_epoch += 1;
+        // Answers for the old session are ignored from here on.
+        self.settings_in_flight = 0;
         self.opening = true;
         // Reconnect tries again if the connection ends before the session is open.
         self.pending_action = Some(action.clone());
