@@ -1029,7 +1029,6 @@ fn anchored_top(app: &mut App, last: &TimelineHitMap, height: usize) -> Option<u
     Some(new.start_line + offset.min(new_len.saturating_sub(1)))
 }
 
-/// `last` tells where everything was in the previous frame.
 /// `last` and `selected` are the layout and the selected text of the last frame.
 pub(super) fn draw_timeline(
     f: &mut Frame,
@@ -1128,7 +1127,7 @@ fn draw_jump_pill(f: &mut Frame, app: &mut App, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::client::PendingPermission;
+    use crate::acp::client::{AcpEvent, PendingPermission};
     use crate::acp::terminal_mgr::TerminalSnapshot;
     use crate::test_support::{ctrl, screen, test_app};
     use std::time::Instant;
@@ -1220,6 +1219,22 @@ mod tests {
             .insert("T".into(), terminal("one\ntwo\nthree"));
         app.touch(0);
         assert!(screen(&mut app, 90, 20).join("\n").contains("three"));
+    }
+
+    #[test]
+    fn every_card_with_a_terminal_shows_its_new_output() {
+        let mut app = test_app();
+        for id in ["1", "2"] {
+            let mut running = card(id, "execute", "in_progress");
+            running.terminal_ids = vec!["T".into()];
+            app.push_item(TimelineItem::ToolCall(running));
+        }
+        for output in ["one", "one\ntwo"] {
+            app.handle_acp(AcpEvent::TerminalUpdated(terminal(output)));
+            let text = screen(&mut app, 90, 20).join("\n");
+            let last = output.lines().last().unwrap();
+            assert_eq!(text.matches(last).count(), 2, "{text}");
+        }
     }
 
     #[test]

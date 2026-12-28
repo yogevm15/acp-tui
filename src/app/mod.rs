@@ -196,7 +196,6 @@ pub struct App {
     pub timeline_hit: TimelineHitMap,
     pub pending_timeline_anchor: Option<TimelineScrollAnchor>,
     pub tool_index: HashMap<String, usize>,
-    pub terminal_owner: HashMap<String, usize>,
     pub terminals: HashMap<String, TerminalSnapshot>,
     pub plan: Vec<PlanEntry>,
     pub plan_markdown: Option<String>,
@@ -329,7 +328,6 @@ impl App {
             timeline_hit: TimelineHitMap::default(),
             pending_timeline_anchor: None,
             tool_index: HashMap::new(),
-            terminal_owner: HashMap::new(),
             terminals: HashMap::new(),
             plan: Vec::new(),
             plan_markdown: None,
@@ -467,6 +465,17 @@ impl App {
         }
     }
 
+    /// Every tool call that shows this terminal has to be rendered again.
+    fn touch_terminal(&mut self, id: &str) {
+        for (item, rev) in self.timeline.iter().zip(&mut self.item_revs) {
+            if let TimelineItem::ToolCall(card) = item
+                && card.terminal_ids.iter().any(|t| t == id)
+            {
+                *rev = rev.wrapping_add(1);
+            }
+        }
+    }
+
     pub fn is_item_expanded(&self, idx: usize) -> bool {
         if let Some(Some(explicit)) = self.item_expanded.get(idx) {
             return *explicit;
@@ -546,7 +555,6 @@ impl App {
         self.clear_selection();
         self.pending_timeline_anchor = None;
         self.tool_index.clear();
-        self.terminal_owner.clear();
         self.scroll_from_bottom = 0;
         self.last_total_lines = 0;
     }

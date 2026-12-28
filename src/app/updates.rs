@@ -447,7 +447,6 @@ impl App {
         raw_output: Option<Value>,
         meta: Option<Value>,
     ) {
-        let mut new_terminals: Vec<String> = Vec::new();
         let (command_hint, was_running) = {
             let TimelineItem::ToolCall(card) = &mut self.timeline[idx] else {
                 return;
@@ -499,7 +498,6 @@ impl App {
                             new_text,
                         }),
                         ToolCallContent::Terminal { terminal_id } => {
-                            new_terminals.push(terminal_id.clone());
                             card.terminal_ids.push(terminal_id);
                         }
                         ToolCallContent::Unknown => {}
@@ -525,9 +523,6 @@ impl App {
         };
         self.track_file_edits(idx, was_running);
 
-        for tid in new_terminals {
-            self.terminal_owner.insert(tid, idx);
-        }
         if let Some(m) = meta {
             self.apply_terminal_meta(idx, &m, &command_hint);
         }
@@ -621,7 +616,7 @@ impl App {
             owned.push(tid.to_string());
         }
         for tid in owned {
-            self.terminal_owner.insert(tid.clone(), idx);
+            self.touch_terminal(&tid);
             if let TimelineItem::ToolCall(card) = &mut self.timeline[idx]
                 && !card.terminal_ids.contains(&tid)
             {

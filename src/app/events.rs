@@ -167,9 +167,7 @@ impl App {
             AcpEvent::TerminalUpdated(snap) => {
                 let id = snap.terminal_id.clone();
                 self.terminals.insert(id.clone(), snap);
-                if let Some(&idx) = self.terminal_owner.get(&id) {
-                    self.touch(idx);
-                }
+                self.touch_terminal(&id);
             }
             AcpEvent::FileWritten(rec) => {
                 let after = FileContent::Bytes(rec.new_text.into_bytes());

@@ -96,7 +96,6 @@ impl App {
         self.item_expanded.truncate(len);
         self.render_cache.truncate(len);
         self.tool_index.retain(|_, idx| *idx < len);
-        self.terminal_owner.retain(|_, idx| *idx < len);
         self.scroll_from_bottom = 0;
         self.clear_selection();
         self.last_turn_duration = None;
