@@ -4,18 +4,19 @@ use crate::acp::terminal_mgr::{TerminalManager, TerminalSnapshot};
 use crate::acp::types::*;
 use anyhow::{Context, Result};
 use chrono::Local;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 
 #[derive(Debug, Clone)]
 pub enum RpcDirection {
@@ -57,13 +58,22 @@ pub enum AcpEvent {
     SessionUpdate(SessionNotification),
     PermissionRequest(PendingPermission),
     ElicitationRequest(PendingElicitation),
-    ElicitationComplete { elicitation_id: String },
+    ElicitationComplete {
+        elicitation_id: String,
+    },
+    /// The agent withdrew a request. If it was waiting for the user, its responder is closed.
+    RequestCancelled,
     TerminalUpdated(TerminalSnapshot),
     FileWritten(FileWriteRecord),
-    ExtNotification { method: String, params: Value },
+    ExtNotification {
+        method: String,
+        params: Value,
+    },
     RpcLog(RpcLogEntry),
     StderrLine(String),
-    Disconnected { reason: String },
+    Disconnected {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -84,14 +94,19 @@ pub struct AcpClientHandle {
 
 type PendingMap = HashMap<RequestId, oneshot::Sender<Result<Value, RpcError>>>;
 
+/// How long an agent that closed its output gets to exit and to finish writing to stderr.
+const EXIT_GRACE: Duration = Duration::from_millis(300);
+
 struct AcpClientInner {
     spec: AgentSpawnSpec,
     stdin_tx: mpsc::UnboundedSender<String>,
-    /// Requests waiting for a response; `None` once the agent closed the connection.
-    pending: Mutex<Option<PendingMap>>,
+    /// Requests waiting for a response, or why the connection ended.
+    pending: Mutex<Result<PendingMap, String>>,
+    /// Requests from the agent that are being handled, to be able to cancel them.
+    handling: Mutex<HashMap<RequestId, oneshot::Sender<()>>>,
     next_id: AtomicI64,
     terminal_mgr: TerminalManager,
-    child: Mutex<Option<Child>>,
+    child: tokio::sync::Mutex<Option<Child>>,
     events: EventSender,
 }
 
@@ -121,8 +136,26 @@ impl EventSender {
 }
 
 impl AcpClientInner {
-    fn pending(&self) -> std::sync::MutexGuard<'_, Option<PendingMap>> {
+    fn pending(&self) -> MutexGuard<'_, Result<PendingMap, String>> {
         self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn handling(&self) -> MutexGuard<'_, HashMap<RequestId, oneshot::Sender<()>>> {
+        self.handling.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Says how the agent ended after it closed its output.
+    async fn exit_reason(&self) -> String {
+        let mut child = self.child.lock().await;
+        if let Some(child) = child.as_mut() {
+            let pid = child.id();
+            if let Ok(Ok(status)) = tokio::time::timeout(EXIT_GRACE, child.wait()).await {
+                // Descendants of a wrapper such as `npx` may still hold stderr open.
+                process::kill_leftover_group(pid);
+                return format!("it exited ({status})");
+            }
+        }
+        "it closed its output".to_string()
     }
 }
 
@@ -141,8 +174,8 @@ fn decode<T: DeserializeOwned>(method: &str, params: Value) -> Result<T, RpcErro
         .map_err(|e| RpcError::invalid_params(format!("Invalid {method}: {e}")))
 }
 
-fn closed_error() -> RpcError {
-    RpcError::internal_error("The connection to the agent is closed")
+fn closed_error(reason: &str) -> RpcError {
+    RpcError::internal_error(format!("The connection to the agent is closed: {reason}"))
 }
 
 fn encode<T: Serialize>(value: T) -> Result<Value, RpcError> {
@@ -182,10 +215,11 @@ impl AcpClientHandle {
         let (term_tx, mut term_rx) = mpsc::unbounded_channel::<TerminalSnapshot>();
         let inner = Arc::new(AcpClientInner {
             stdin_tx,
-            pending: Mutex::new(Some(HashMap::new())),
+            pending: Mutex::new(Ok(HashMap::new())),
+            handling: Mutex::new(HashMap::new()),
             next_id: AtomicI64::new(1),
             terminal_mgr: TerminalManager::new(spec.cwd.clone(), term_tx),
-            child: Mutex::new(Some(child)),
+            child: tokio::sync::Mutex::new(Some(child)),
             events: events.clone(),
             spec,
         });
@@ -206,7 +240,7 @@ impl AcpClientHandle {
             }
         });
 
-        tokio::spawn(async move {
+        let stderr_task = tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
             let mut buf = Vec::new();
             while let Ok(1..) = reader.read_until(b'\n', &mut buf).await {
@@ -219,18 +253,22 @@ impl AcpClientHandle {
             }
         });
 
-        tokio::spawn(Self::read_messages(inner.clone(), stdout));
+        tokio::spawn(Self::read_messages(inner.clone(), stdout, stderr_task));
         Ok(Self { inner })
     }
 
-    async fn read_messages(inner: Arc<AcpClientInner>, stdout: ChildStdout) {
+    async fn read_messages(
+        inner: Arc<AcpClientInner>,
+        stdout: ChildStdout,
+        stderr_task: JoinHandle<()>,
+    ) {
         let mut reader = BufReader::with_capacity(64 * 1024, stdout);
         let mut buf = Vec::new();
         let reason = loop {
             buf.clear();
             match reader.read_until(b'\n', &mut buf).await {
-                Ok(0) => break "Agent closed stdout".to_string(),
-                Err(e) => break format!("Agent stdout read error: {e}"),
+                Ok(0) => break inner.exit_reason().await,
+                Err(e) => break format!("reading its output failed: {e}"),
                 Ok(_) => {}
             }
             let text = String::from_utf8_lossy(&buf);
@@ -251,12 +289,17 @@ impl AcpClientHandle {
             }
         };
 
-        // Taking the map also makes every later request fail right away.
-        let waiting = inner.pending().take().unwrap_or_default();
-        for tx in waiting.into_values() {
+        // The last lines on stderr often tell why, so the app should have them before the event.
+        let _ = tokio::time::timeout(EXIT_GRACE, stderr_task).await;
+
+        // Replacing the map also makes every later request fail right away.
+        let waiting = std::mem::replace(&mut *inner.pending(), Err(reason.clone()));
+        inner.events.send(AcpEvent::Disconnected {
+            reason: reason.clone(),
+        });
+        for tx in waiting.unwrap_or_default().into_values() {
             let _ = tx.send(Err(RpcError::internal_error(reason.clone())));
         }
-        inner.events.send(AcpEvent::Disconnected { reason });
     }
 
     fn dispatch_incoming(inner: &Arc<AcpClientInner>, mut msg: Value) {
@@ -279,7 +322,7 @@ impl AcpClientHandle {
                     ),
                     &error.as_ref().unwrap_or(&result).to_string(),
                 );
-                let waiter = inner.pending().as_mut().and_then(|p| p.remove(&id));
+                let waiter = inner.pending().as_mut().ok().and_then(|p| p.remove(&id));
                 if let Some(tx) = waiter {
                     let _ = tx.send(match error {
                         Some(e) => Err(serde_json::from_value(e).unwrap_or_else(|_| {
@@ -300,11 +343,21 @@ impl AcpClientHandle {
                     format!("req #{id} {method}"),
                     &params.to_string(),
                 );
+                let (cancel, cancelled) = oneshot::channel();
+                inner.handling().insert(id.clone(), cancel);
                 // On its own task: `request_permission` or `wait_for_exit` can take minutes and
                 // must not hold up the updates that follow.
                 let inner = inner.clone();
                 tokio::spawn(async move {
-                    let result = Self::handle_agent_request(&inner, &method, params).await;
+                    let result = tokio::select! {
+                        result = Self::handle_agent_request(&inner, &method, params) => Some(result),
+                        Ok(()) = cancelled => None,
+                    };
+                    inner.handling().remove(&id);
+                    let result = result.unwrap_or_else(|| {
+                        inner.events.send(AcpEvent::RequestCancelled);
+                        Err(RpcError::request_cancelled())
+                    });
                     Self::send_response(&inner, id, result);
                 });
             }
@@ -322,8 +375,8 @@ impl AcpClientHandle {
             .log(RpcDirection::Incoming, summary, &params.to_string());
 
         inner.events.send(match method.as_str() {
-            "session/update" => match serde_json::from_value::<RawSessionNotification>(params) {
-                Ok(raw) => AcpEvent::SessionUpdate(raw.into_typed()),
+            "session/update" => match serde_json::from_value(params) {
+                Ok(update) => AcpEvent::SessionUpdate(update),
                 Err(e) => {
                     inner.events.log(
                         RpcDirection::Stderr,
@@ -340,6 +393,14 @@ impl AcpClientHandle {
                     .unwrap_or_default()
                     .to_string(),
             },
+            "$/cancel_request" => {
+                if let Some(Ok(id)) = params.get("requestId").map(RequestId::deserialize)
+                    && let Some(cancel) = inner.handling().remove(&id)
+                {
+                    let _ = cancel.send(());
+                }
+                return;
+            }
             _ => AcpEvent::ExtNotification { method, params },
         });
     }
@@ -381,7 +442,16 @@ impl AcpClientHandle {
                     outcome: RequestPermissionOutcome::Cancelled,
                 }))
             }
-            "elicitation/create" => encode(Self::elicit(inner, decode(method, params)?).await),
+            "elicitation/create" => {
+                let request: CreateElicitationRequest = decode(method, params)?;
+                if !matches!(request.mode.as_str(), "" | "form" | "url") {
+                    return Err(RpcError::invalid_params(format!(
+                        "Unsupported elicitation mode: {}",
+                        request.mode
+                    )));
+                }
+                encode(Self::elicit(inner, request).await)
+            }
             "cursor/ask_question" => {
                 let resp = Self::elicit(inner, cursor_question(&params)).await;
                 let answer = resp.content.and_then(|mut c| c.remove("answer"));
@@ -449,7 +519,11 @@ impl AcpClientHandle {
         params: Value,
     ) -> impl Future<Output = Result<Value, RpcError>> + Send + use<> {
         let response = self.start_request(method, params);
-        async move { response?.await.unwrap_or_else(|_| Err(closed_error())) }
+        async move {
+            response?
+                .await
+                .unwrap_or_else(|_| Err(closed_error("no response")))
+        }
     }
 
     fn start_request(
@@ -462,7 +536,7 @@ impl AcpClientHandle {
         self.inner
             .pending()
             .as_mut()
-            .ok_or_else(closed_error)?
+            .map_err(|reason| closed_error(reason))?
             .insert(id.clone(), tx);
 
         let payload = json!({
@@ -477,12 +551,7 @@ impl AcpClientHandle {
             format!("req #{id} {method}"),
             &payload,
         );
-        if self.inner.stdin_tx.send(payload).is_err() {
-            if let Some(pending) = self.inner.pending().as_mut() {
-                pending.remove(&id);
-            }
-            return Err(closed_error());
-        }
+        self.send_line(payload)?;
         Ok(rx)
     }
 
@@ -496,24 +565,30 @@ impl AcpClientHandle {
         self.inner
             .events
             .log(RpcDirection::Outgoing, format!("notify {method}"), &payload);
+        self.send_line(payload)
+    }
+
+    fn send_line(&self, line: String) -> Result<(), RpcError> {
         self.inner
             .stdin_tx
-            .send(payload)
-            .map_err(|_| closed_error())
+            .send(line)
+            .map_err(|_| closed_error("it closed its input"))
     }
 
     pub async fn initialize(&self, meta: Option<Value>) -> Result<InitializeResponse, RpcError> {
-        let req = InitializeRequest {
-            protocol_version: PROTOCOL_VERSION,
-            client_capabilities: Some(ClientCapabilities::full_tui()),
-            client_info: Some(Implementation {
-                name: "acp-tui".to_string(),
-                title: Some("ACP TUI".to_string()),
-                version: env!("CARGO_PKG_VERSION").to_string(),
-            }),
-            meta,
-        };
-        self.request("initialize", encode(req)?).await
+        let mut params = json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "clientCapabilities": client_capabilities(),
+            "clientInfo": {
+                "name": "acp-tui",
+                "title": "ACP TUI",
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+        });
+        if let Some(meta) = meta {
+            params["_meta"] = meta;
+        }
+        self.request("initialize", params).await
     }
 
     pub fn authenticate(
@@ -629,9 +704,9 @@ impl AcpClientHandle {
         )
     }
 
-    /// Whether the agent closed the connection.
-    pub fn is_closed(&self) -> bool {
-        self.inner.pending().is_none()
+    /// Why the connection ended, if it did.
+    pub fn closed_reason(&self) -> Option<String> {
+        self.inner.pending().as_ref().err().cloned()
     }
 
     pub fn cancel(&self, session_id: &str) -> Result<(), RpcError> {
@@ -641,13 +716,7 @@ impl AcpClientHandle {
     /// Kills the terminals, asks the agent to exit and kills it if it does not.
     pub async fn shutdown(&self) {
         self.inner.terminal_mgr.shutdown_all().await;
-        let child = self
-            .inner
-            .child
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        let Some(mut child) = child else {
+        let Some(mut child) = self.inner.child.lock().await.take() else {
             return;
         };
         let pid = child.id();
@@ -665,6 +734,23 @@ impl AcpClientHandle {
     }
 }
 
+fn client_capabilities() -> Value {
+    json!({
+        "fs": { "readTextFile": true, "writeTextFile": true },
+        "terminal": true,
+        "session": {
+            "compaction": {},
+            "configOptions": { "boolean": {} },
+            "notices": {},
+        },
+        "subagents": {},
+        "plan": {},
+        "auth": { "terminal": true },
+        "elicitation": { "form": {}, "url": {} },
+        "_meta": { "terminal_output": true },
+    })
+}
+
 /// Maps Cursor's `cursor/ask_question` extension to a one-field elicitation form.
 fn cursor_question(params: &Value) -> CreateElicitationRequest {
     let text = |key: &str| params.get(key).and_then(Value::as_str).map(String::from);
@@ -675,14 +761,98 @@ fn cursor_question(params: &Value) -> CreateElicitationRequest {
             .or_else(|| text("message"))
             .unwrap_or_else(|| "Agent requested input".to_string()),
         session_id: text("sessionId"),
-        tool_call_id: None,
-        elicitation_id: None,
         url: None,
         schema: Some(ElicitationSchema {
-            title: Some("Question".to_string()),
-            description: None,
-            properties: HashMap::from([("answer".to_string(), answer)]),
+            properties: Map::from_iter([("answer".to_string(), answer)]),
             required: vec!["answer".to_string()],
         }),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    /// Starts a shell script as the agent.
+    fn spawn_script(script: &str) -> (AcpClientHandle, UnboundedReceiver<AgentEvent>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let spec = AgentSpawnSpec {
+            instance: 1,
+            label: "script".into(),
+            command: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            env: HashMap::new(),
+            cwd: std::env::temp_dir(),
+        };
+        (AcpClientHandle::spawn(spec, tx).unwrap(), rx)
+    }
+
+    /// The next event other than log entries.
+    async fn next_event(rx: &mut UnboundedReceiver<AgentEvent>) -> AcpEvent {
+        let next = async {
+            loop {
+                match rx.recv().await.expect("the client is alive").event {
+                    AcpEvent::RpcLog(_) => {}
+                    event => return event,
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), next)
+            .await
+            .expect("an event")
+    }
+
+    #[tokio::test]
+    async fn an_exit_is_explained_by_its_status_and_stderr() {
+        // The background process holds stderr open, as descendants of `npx` can.
+        let (client, mut rx) =
+            spawn_script("sleep 20 >/dev/null & read line; echo boom >&2; exit 3");
+        let error = client.initialize(None).await.unwrap_err();
+        assert_eq!(error.user_message(), "it exited (exit status: 3)");
+        assert!(matches!(next_event(&mut rx).await, AcpEvent::StderrLine(l) if l == "boom"));
+        let event = next_event(&mut rx).await;
+        assert!(
+            matches!(&event, AcpEvent::Disconnected { reason } if reason == "it exited (exit status: 3)"),
+            "{event:?}"
+        );
+        assert!(client.closed_reason().is_some());
+        let error = client.logout().await.unwrap_err();
+        assert!(error.message.contains("exit status: 3"), "{error}");
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_only_closes_its_output_is_disconnected() {
+        let (client, mut rx) = spawn_script("exec >&-; sleep 20");
+        assert!(matches!(
+            next_event(&mut rx).await,
+            AcpEvent::Disconnected { reason } if reason == "it closed its output"
+        ));
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn the_agent_can_cancel_its_request() {
+        let ask = r#"{"jsonrpc":"2.0","id":"q","method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"t"},"options":[]}}"#;
+        let cancel = r#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"q"}}"#;
+        // Waits for a line before it cancels, and shows the answer on stderr.
+        let (client, mut rx) = spawn_script(&format!(
+            "echo '{ask}'; read line; echo '{cancel}'; read answer; echo \"$answer\" >&2"
+        ));
+        let AcpEvent::PermissionRequest(pending) = next_event(&mut rx).await else {
+            panic!("no permission request");
+        };
+        client.cancel("s").unwrap();
+        assert!(matches!(
+            next_event(&mut rx).await,
+            AcpEvent::RequestCancelled
+        ));
+        assert!(pending.responder.is_closed());
+        let AcpEvent::StderrLine(answer) = next_event(&mut rx).await else {
+            panic!("no answer");
+        };
+        assert!(answer.contains("-32800") && answer.contains(r#""id":"q""#));
+        client.shutdown().await;
     }
 }

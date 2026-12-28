@@ -307,6 +307,7 @@ async fn a_failed_start_is_reported_once() {
     let errors = errors(&h.app);
     assert_eq!(errors.len(), 2, "{errors:?}");
     assert!(errors[0].starts_with("Could not start agent \"mock\""));
+    assert!(errors[0].ends_with(": it exited (exit status: 3)"));
     assert!(errors[1].contains("missing API key"));
 }
 

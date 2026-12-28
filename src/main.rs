@@ -12,8 +12,8 @@ mod tests;
 mod ui;
 
 use crate::app::{App, AppInit, AppMsg, SessionAction};
-use crate::cli::{Cli, CliSubcommand};
-use crate::config::{AppStateStore, ResolvedAgentProfile, load_agents};
+use crate::cli::{Cli, CliSubcommand, existing_dir, resume_command};
+use crate::config::{AcpConfig, AppStateStore, ResolvedAgentProfile, load_agents};
 use crate::state::ExternalTerminalCommand;
 use crate::ui::theme::Theme;
 use anyhow::{Context, Result, bail};
@@ -72,27 +72,54 @@ fn leave_tui(keyboard_enhanced: bool) {
 }
 
 fn resolve_profile(
-    cli: &Cli,
-    profiles: &[ResolvedAgentProfile],
+    config: &AcpConfig,
+    wanted: Option<&str>,
     last_agent: Option<&str>,
 ) -> Result<ResolvedAgentProfile> {
-    if let Some(id) = &cli.agent {
-        return profiles
+    let agents = &config.agents;
+    if let Some(id) = wanted {
+        return agents
             .iter()
             .find(|p| p.id.eq_ignore_ascii_case(id))
             .cloned()
             .with_context(|| {
-                let ids: Vec<&str> = profiles.iter().map(|p| p.id.as_str()).collect();
-                format!(
-                    "Unknown agent '{id}'. Agents in acp.json: {}",
+                let ids: Vec<&str> = agents.iter().map(|p| p.id.as_str()).collect();
+                let mut message = format!(
+                    "Unknown agent '{id}'. Agents in {}: {}",
+                    config.path.display(),
                     ids.join(", ")
-                )
+                );
+                // The wanted agent may be one of the skipped ones.
+                for warning in &config.warnings {
+                    message.push_str(&format!("\n{warning}"));
+                }
+                message
             });
     }
-    if let Some(p) = last_agent.and_then(|id| profiles.iter().find(|p| p.id == id)) {
-        return Ok(p.clone());
+    last_agent
+        .and_then(|id| agents.iter().find(|p| p.id == id))
+        .or_else(|| agents.first())
+        .cloned()
+        .context("acp.json has no agents")
+}
+
+fn list_agents(config: &AcpConfig) {
+    println!("Agents from {}\n", config.path.display());
+    println!("{:<20} {:<10} COMMAND", "NAME", "STATUS");
+    for p in &config.agents {
+        println!(
+            "{:<20} {:<10} {}",
+            p.id,
+            if p.available { "ready" } else { "not found" },
+            p.command_line_display()
+        );
     }
-    profiles.first().cloned().context("acp.json has no agents")
+    if !config.warnings.is_empty() {
+        println!();
+    }
+    for warning in &config.warnings {
+        println!("warning: {warning}");
+    }
 }
 
 /// Runs an interactive command (such as a login flow) while the TUI is suspended.
@@ -232,7 +259,8 @@ async fn run_app(
                 Some(Ok(Event::Mouse(m))) => app.handle_mouse(m),
                 Some(Ok(Event::Resize(_, _))) => app.dirty = true,
                 Some(Ok(_)) => {}
-                Some(Err(_)) | None => break,
+                Some(Err(e)) => return Err(e).context("Reading terminal input failed"),
+                None => bail!("The terminal input was closed"),
             },
             _ = tick.tick() => app.tick(),
             _ = tokio::time::sleep_until(next_frame.into()), if app.dirty => {}
@@ -245,54 +273,37 @@ async fn run_app(
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let cwd = match &cli.cwd {
-        Some(p) => {
-            std::fs::canonicalize(p).with_context(|| format!("Invalid --cwd {}", p.display()))?
-        }
-        None => std::env::current_dir()?,
-    };
-    let (acp_json_path, profiles) = load_agents(cli.acp_json.as_deref())?;
-
+    let config = load_agents(cli.acp_json.as_deref())?;
     if let Some(CliSubcommand::Agents) = &cli.subcommand {
-        println!("Agents from {}\n", acp_json_path.display());
-        println!("{:<20} {:<10} COMMAND", "NAME", "STATUS");
-        for p in &profiles {
-            println!(
-                "{:<20} {:<10} {}",
-                p.id,
-                if p.available { "ready" } else { "not found" },
-                p.command_line_display()
-            );
-        }
+        list_agents(&config);
         return Ok(());
     }
 
-    let store = AppStateStore::new();
-    let prefs = store.load_prefs();
-    let profile = resolve_profile(&cli, &profiles, prefs.last_agent_id.as_deref())?;
-    if !profile.available {
-        eprintln!(
-            "warning: the command for agent '{}' was not found ({}).",
-            profile.id,
-            profile.command_line_display()
-        );
-    }
-    let theme_name = cli
-        .theme
-        .clone()
-        .or_else(|| prefs.theme.clone())
-        .unwrap_or_else(|| "opencode".to_string());
-
-    let add_dirs: Vec<String> = cli
+    let launch_dir = std::env::current_dir()?;
+    let cwd = match &cli.cwd {
+        Some(path) => existing_dir("--cwd", path)?,
+        None => launch_dir.clone(),
+    };
+    let add_dirs = cli
         .add_dirs
         .iter()
-        .map(|d| {
-            std::fs::canonicalize(d)
-                .unwrap_or_else(|_| d.clone())
+        .map(|path| {
+            Ok(existing_dir("--add-dir", path)?
                 .to_string_lossy()
-                .into_owned()
+                .into_owned())
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
+    let store = AppStateStore::new();
+    let prefs = store.load_prefs();
+    let profile = resolve_profile(
+        &config,
+        cli.agent.as_deref(),
+        prefs.last_agent_id.as_deref(),
+    )?;
+    let theme = cli
+        .theme
+        .clone()
+        .unwrap_or_else(|| Theme::by_name(prefs.theme.as_deref().unwrap_or_default()));
     let cli_mode = cli
         .mode
         .clone()
@@ -315,11 +326,11 @@ async fn main() -> Result<()> {
     };
 
     let mut app = App::new(AppInit {
-        acp_json_path,
+        acp_json_path: config.path,
         store,
         prefs,
-        theme: Theme::by_name(&theme_name),
-        profiles,
+        theme,
+        profiles: config.agents,
         profile,
         cwd,
         add_dirs,
@@ -327,6 +338,7 @@ async fn main() -> Result<()> {
         cli_model: cli.model.clone(),
         initial_prompt: cli.prompt.clone(),
         auto_approve: cli.yolo,
+        warnings: config.warnings,
         acp_tx,
         msg_tx,
     });
@@ -360,12 +372,14 @@ async fn main() -> Result<()> {
     if let Some(sid) = &app.session_id
         && app.session_has_prompt
     {
-        // The terminal may be gone (SIGHUP), and `println!` would panic then.
-        let _ = writeln!(
-            std::io::stdout(),
-            "Session {sid}\nResume with: acp-tui --agent {} --session {sid}",
-            app.profile.id
+        let command = resume_command(
+            &app.profile.id,
+            sid,
+            (app.cwd != launch_dir).then_some(app.cwd.as_path()),
+            cli.acp_json.as_deref(),
         );
+        // The terminal may be gone (SIGHUP), and `println!` would panic then.
+        let _ = writeln!(std::io::stdout(), "Session {sid}\nResume with: {command}");
     }
     Ok(())
 }

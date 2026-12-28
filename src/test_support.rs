@@ -44,7 +44,7 @@ pub fn mock_profile(flags: &[&str]) -> ResolvedAgentProfile {
 }
 
 pub fn python_available() -> bool {
-    crate::config::find_binary_in_path("python3").is_some()
+    crate::config::find_binary_in_path("python3", None).is_some()
 }
 
 /// An app with the event channels that `main` would read.
@@ -80,6 +80,7 @@ impl Harness {
             cli_model: None,
             initial_prompt: None,
             auto_approve: false,
+            warnings: Vec::new(),
             acp_tx,
             msg_tx,
         };

@@ -103,6 +103,22 @@ impl App {
         }
     }
 
+    /// Closes prompts whose request the agent has cancelled.
+    pub(super) fn close_withdrawn_interactions(&mut self) {
+        self.permission_queue.retain(|p| !p.responder.is_closed());
+        self.elicitation_queue.retain(|e| !e.responder.is_closed());
+        let withdrawn = match &self.modal {
+            Some(ActiveModal::Permission(state)) => state.pending.responder.is_closed(),
+            Some(ActiveModal::Elicitation(state)) => state.pending.responder.is_closed(),
+            _ => false,
+        };
+        if withdrawn {
+            self.modal = None;
+            self.toast("The agent withdrew its request", false);
+            self.show_next_interaction();
+        }
+    }
+
     pub(super) fn cancel_all_interactions(&mut self) {
         let modal = self.modal.take();
         match modal {
@@ -220,20 +236,10 @@ pub fn build_elicitation_fields(schema: Option<&ElicitationSchema>) -> Vec<Elici
     let Some(schema) = schema else {
         return Vec::new();
     };
-    let mut keys: Vec<&String> = schema.properties.keys().collect();
-    keys.sort_by_key(|k| {
-        (
-            schema
-                .required
-                .iter()
-                .position(|r| r == *k)
-                .unwrap_or(usize::MAX),
-            (*k).clone(),
-        )
-    });
-    keys.into_iter()
-        .map(|key| {
-            let prop = &schema.properties[key];
+    schema
+        .properties
+        .iter()
+        .map(|(key, prop)| {
             let ty = prop
                 .get("type")
                 .and_then(|t| t.as_str())
@@ -366,5 +372,58 @@ pub(super) fn elicitation_field_value(f: &ElicitationField) -> Option<Value> {
                 .collect();
             (!vals.is_empty() || !f.required).then_some(Value::Array(vals))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::test_app;
+    use serde_json::json;
+    use tokio::sync::oneshot;
+
+    fn ask(app: &mut App, message: &str) -> oneshot::Receiver<CreateElicitationResponse> {
+        let (responder, rx) = oneshot::channel();
+        let request = serde_json::from_value(json!({ "message": message })).unwrap();
+        app.on_elicitation_request(PendingElicitation { request, responder });
+        rx
+    }
+
+    fn shown_question(app: &App) -> Option<&str> {
+        match &app.modal {
+            Some(ActiveModal::Elicitation(state)) => Some(&state.pending.request.message),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn withdrawn_questions_make_room_for_the_next_one() {
+        let mut app = test_app();
+        let first = ask(&mut app, "first");
+        let second = ask(&mut app, "second");
+        let _third = ask(&mut app, "third");
+
+        drop(second);
+        app.handle_acp(AcpEvent::RequestCancelled);
+        assert_eq!(shown_question(&app), Some("first"));
+        drop(first);
+        app.handle_acp(AcpEvent::RequestCancelled);
+        assert_eq!(shown_question(&app), Some("third"));
+        assert!(app.elicitation_queue.is_empty());
+    }
+
+    #[test]
+    fn form_fields_are_in_the_order_of_the_schema() {
+        let schema = serde_json::from_value(json!({
+            "properties": { "q1": {}, "q10": {}, "q2": {} },
+            "required": ["q2"],
+        }))
+        .unwrap();
+        let fields = build_elicitation_fields(Some(&schema));
+        let keys: Vec<(&str, bool)> = fields
+            .iter()
+            .map(|f| (f.key.as_str(), f.required))
+            .collect();
+        assert_eq!(keys, [("q1", false), ("q10", false), ("q2", true)]);
     }
 }

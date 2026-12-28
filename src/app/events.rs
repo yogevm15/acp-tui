@@ -158,6 +158,7 @@ impl App {
             }
             AcpEvent::PermissionRequest(p) => self.on_permission_request(p),
             AcpEvent::ElicitationRequest(e) => self.on_elicitation_request(e),
+            AcpEvent::RequestCancelled => self.close_withdrawn_interactions(),
             AcpEvent::ElicitationComplete { elicitation_id } => {
                 self.toast(
                     format!("Elicitation {} complete", short_id(&elicitation_id)),
@@ -200,7 +201,6 @@ impl App {
                             };
                             Some(PlanEntry {
                                 content: content.to_string(),
-                                priority: "medium".to_string(),
                                 status: status.to_string(),
                             })
                         })

@@ -250,7 +250,7 @@ impl App {
                     client.shutdown().await;
                     tx.send(AppMsg::ConnectFailed {
                         instance,
-                        error: e.to_string(),
+                        error: e.user_message(),
                     })
                 }
             };
@@ -270,9 +270,9 @@ impl App {
 
     pub(super) fn on_connected(&mut self, client: AcpClientHandle, init: InitializeResponse) {
         self.starting_client = None;
-        if client.is_closed() {
+        if let Some(reason) = client.closed_reason() {
             tokio::spawn(async move { client.shutdown().await });
-            self.on_connect_failed("the agent exited right after it started");
+            self.on_connect_failed(&reason);
             return;
         }
         if init.protocol_version != PROTOCOL_VERSION {
@@ -287,8 +287,8 @@ impl App {
         self.init = Some(init);
         self.status = ConnectionStatus::Connected;
         if self.prefs.last_agent_id.as_ref() != Some(&self.profile.id) {
-            self.prefs.last_agent_id = Some(self.profile.id.clone());
-            self.store.save_prefs(&self.prefs);
+            let id = self.profile.id.clone();
+            self.update_prefs(|p| p.last_agent_id = Some(id.clone()));
         }
         let action = self.pending_action.take().unwrap_or(SessionAction::New);
         self.open_session(action);
@@ -419,10 +419,14 @@ impl App {
         if in_place {
             self.end_turn("cancelled");
         } else {
-            self.reset_session_state(true);
+            // Without a session, the timeline only has messages about starting up, a session that
+            // could not be loaded, or the conversation that is being resumed.
+            self.reset_session_state(self.session_id.is_some());
         }
         self.session_epoch += 1;
         self.opening = true;
+        // Reconnect tries again if the connection ends before the session is open.
+        self.pending_action = Some(action.clone());
         self.pending_updates.clear();
 
         let cwd = self.cwd.to_string_lossy().into_owned();
@@ -462,14 +466,10 @@ impl App {
 
     pub(super) fn on_session_open_failed(&mut self, action: SessionAction, error: RpcError) {
         self.opening = false;
+        self.pending_action = None;
         // A fork or rewind that failed leaves the original session in place.
         for n in std::mem::take(&mut self.pending_updates) {
             self.on_session_update(n);
-        }
-        if self.client.is_none() {
-            // The connection was lost, which is reported separately. Reconnect tries again.
-            self.pending_action = Some(action);
-            return;
         }
         if error.is_auth_required() {
             self.status = ConnectionStatus::AuthRequired;
@@ -835,4 +835,45 @@ fn find_entry(entries: &[(String, String, Option<String>)], query: &str) -> Opti
             })
         })
         .map(|(id, _, _)| id.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{Harness, mock_profile, null_store, python_available, repo_dir};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn startup_messages_stay_visible_when_the_session_opens() {
+        if !python_available() {
+            return;
+        }
+        let mut h = Harness::with(&repo_dir(), null_store(), mock_profile(&[]), |init| {
+            init.warnings = vec!["Skipped agent \"X\"".into()];
+        });
+        // The agent has neither `session/load` nor `session/resume`, so this fails.
+        h.app.connect(Some(SessionAction::Resume {
+            session_id: "gone".into(),
+            cwd: "/".into(),
+        }));
+        h.pump("a new session", |a| a.session_id.is_some() && !a.opening)
+            .await;
+        let messages: Vec<&str> = h
+            .app
+            .timeline
+            .iter()
+            .filter_map(|item| match item {
+                TimelineItem::SystemInfo { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                "Skipped agent \"X\"",
+                "Could not open the session: Method not found",
+                "Starting a new session instead.",
+            ]
+        );
+        h.shutdown().await;
+    }
 }

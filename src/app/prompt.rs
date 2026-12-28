@@ -265,7 +265,7 @@ impl App {
             return;
         }
         self.composer.record_history(&text);
-        self.store.save_history(self.composer.history());
+        self.store.append_history(&text);
         self.composer.take_text();
         self.completion = None;
         if self.try_local_command(text.trim()) {

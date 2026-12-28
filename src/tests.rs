@@ -19,7 +19,7 @@ fn parses_session_updates_leniently() {
         "locations": [{"path": "/a", "line": "12"}],
         "content": [{"type": "diff", "path": "/a", "newText": "n"}, {"type": "future_kind"}]
     });
-    match SessionUpdate::from_value(v) {
+    match serde_json::from_value(v).unwrap() {
         SessionUpdate::ToolCall(t) => {
             assert_eq!(t.locations[0].line, Some(12));
             assert_eq!(t.content.len(), 2);
@@ -28,7 +28,7 @@ fn parses_session_updates_leniently() {
         other => panic!("unexpected {other:?}"),
     }
     assert!(matches!(
-        SessionUpdate::from_value(serde_json::json!({"sessionUpdate": "brand_new"})),
+        serde_json::from_value(serde_json::json!({"sessionUpdate": "brand_new"})).unwrap(),
         SessionUpdate::Unknown
     ));
 }
@@ -146,8 +146,10 @@ fn loads_jetbrains_acp_json() {
         }"#,
     )
     .unwrap();
-    let (used, agents) = load_agents(Some(&path)).unwrap();
-    assert_eq!(used, path);
+    let config = load_agents(Some(&path)).unwrap();
+    assert_eq!(config.path, path);
+    assert!(config.warnings.is_empty());
+    let agents = config.agents;
     let names: Vec<&str> = agents.iter().map(|a| a.id.as_str()).collect();
     assert_eq!(names, vec!["Zeta", "Alpha"], "file order is kept");
     assert!(agents[0].available);
@@ -972,7 +974,6 @@ fn undo_and_rewind_restore_files_truncate_timeline_and_edit_prompt() {
         update: SessionUpdate::AgentMessageChunk(ContentChunk {
             content: ContentBlock::text("Second reply"),
             message_id: Some("a2".into()),
-            meta: None,
         }),
     });
 

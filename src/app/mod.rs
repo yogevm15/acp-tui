@@ -244,6 +244,8 @@ pub struct AppInit {
     pub cli_model: Option<String>,
     pub initial_prompt: Option<String>,
     pub auto_approve: bool,
+    /// Problems in the configuration to tell the user about.
+    pub warnings: Vec<String>,
     pub acp_tx: UnboundedSender<AgentEvent>,
     pub msg_tx: UnboundedSender<AppMsg>,
 }
@@ -255,7 +257,7 @@ impl App {
         let show_thoughts = init.prefs.show_thoughts.unwrap_or(false);
         let expand_tools = init.prefs.expand_tools.unwrap_or(false);
         let auto_approve = init.auto_approve;
-        Self {
+        let mut app = Self {
             theme: init.theme,
             acp_json_path: init.acp_json_path,
             store: init.store,
@@ -345,7 +347,11 @@ impl App {
             dirty: true,
             acp_tx: init.acp_tx,
             msg_tx: init.msg_tx,
+        };
+        for warning in init.warnings {
+            app.error(warning);
         }
+        app
     }
 
     pub fn spinner(&self) -> &'static str {
@@ -552,10 +558,16 @@ impl App {
         );
     }
 
+    /// Changes the preferences here and on disk, where another instance may have changed others.
+    fn update_prefs(&mut self, change: impl Fn(&mut SavedPrefs)) {
+        change(&mut self.prefs);
+        self.store.update_prefs(change);
+    }
+
     fn set_theme(&mut self, name: &str) {
         self.theme = Theme::by_name(name);
-        self.prefs.theme = Some(self.theme.id.to_string());
-        self.store.save_prefs(&self.prefs);
+        let id = self.theme.id;
+        self.update_prefs(|p| p.theme = Some(id.to_string()));
         self.render_epoch += 1;
         self.toast(format!("Theme → {}", self.theme.name), false);
     }
@@ -565,8 +577,8 @@ impl App {
         if matches!(self.selection, Some(SelectionState::Screen { .. })) {
             self.clear_selection();
         }
-        self.prefs.show_sidebar = Some(self.show_sidebar);
-        self.store.save_prefs(&self.prefs);
+        let show = self.show_sidebar;
+        self.update_prefs(|p| p.show_sidebar = Some(show));
     }
 
     fn toggle_thoughts(&mut self) {
@@ -576,8 +588,8 @@ impl App {
                 *exp = None;
             }
         }
-        self.prefs.show_thoughts = Some(self.show_thoughts);
-        self.store.save_prefs(&self.prefs);
+        let show = self.show_thoughts;
+        self.update_prefs(|p| p.show_thoughts = Some(show));
         self.render_epoch = self.render_epoch.wrapping_add(1);
     }
 
@@ -593,8 +605,8 @@ impl App {
                 *exp = None;
             }
         }
-        self.prefs.expand_tools = Some(self.expand_tools);
-        self.store.save_prefs(&self.prefs);
+        let expand = self.expand_tools;
+        self.update_prefs(|p| p.expand_tools = Some(expand));
         self.render_epoch = self.render_epoch.wrapping_add(1);
         self.toast(
             if self.expand_tools {

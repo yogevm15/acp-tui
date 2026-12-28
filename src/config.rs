@@ -2,35 +2,117 @@ use crate::acp::client::AgentSpawnSpec;
 use crate::acp::types::{EnvVariable, HttpHeader, McpServer};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::HashMap;
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
 
-/// One entry of `agent_servers` in a JetBrains / Zed style `acp.json`.
-#[derive(Debug, Clone, Deserialize)]
-pub struct AgentServerEntry {
-    pub command: String,
+#[derive(Debug, Deserialize)]
+struct AcpJson {
     #[serde(default)]
-    pub args: Vec<String>,
+    agent_servers: Map<String, Value>,
     #[serde(default)]
-    pub env: HashMap<String, String>,
-    #[serde(default)]
-    pub default_config_options: serde_json::Map<String, Value>,
-    #[serde(default)]
-    pub default_mode: Option<String>,
-    #[serde(default)]
-    pub default_model: Option<String>,
-    #[serde(default)]
-    pub mcp_servers: Vec<Value>,
+    mcp_servers: Vec<Value>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct AcpJson {
+/// One entry of `agent_servers` in a JetBrains / Zed style `acp.json`.
+#[derive(Debug, Deserialize)]
+struct AgentServerEntry {
+    command: String,
     #[serde(default)]
-    pub agent_servers: serde_json::Map<String, Value>,
+    args: Vec<Scalar>,
     #[serde(default)]
-    pub mcp_servers: Vec<Value>,
+    env: HashMap<String, Scalar>,
+    #[serde(default)]
+    default_config_options: Map<String, Value>,
+    default_mode: Option<String>,
+    default_model: Option<String>,
+    #[serde(default)]
+    mcp_servers: Vec<Value>,
+}
+
+/// An entry of `mcp_servers`: the ACP wire format, plus `env` / `headers` as plain objects.
+#[derive(Debug, Deserialize)]
+struct McpServerEntry {
+    name: String,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    command: Option<String>,
+    #[serde(default)]
+    args: Vec<Scalar>,
+    #[serde(default)]
+    env: NamedValues,
+    url: Option<String>,
+    #[serde(default)]
+    headers: NamedValues,
+}
+
+/// A string that may also be written as a number or boolean, like `"PORT": 3000`.
+#[derive(Debug, Deserialize)]
+#[serde(untagged, expecting = "expected a string, number or boolean")]
+enum Scalar {
+    String(String),
+    Number(serde_json::Number),
+    Bool(bool),
+}
+
+impl From<Scalar> for String {
+    fn from(value: Scalar) -> Self {
+        match value {
+            Scalar::String(s) => s,
+            Scalar::Number(n) => n.to_string(),
+            Scalar::Bool(b) => b.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(
+    untagged,
+    expecting = "`env` and `headers` must be an object of strings or a list of {name, value} pairs"
+)]
+enum NamedValues {
+    Object(BTreeMap<String, Scalar>),
+    List(Vec<NamedValue>),
+}
+
+#[derive(Debug, Deserialize)]
+struct NamedValue {
+    name: String,
+    value: Scalar,
+}
+
+impl Default for NamedValues {
+    fn default() -> Self {
+        Self::List(Vec::new())
+    }
+}
+
+impl NamedValues {
+    /// Converts every name and value with `make`.
+    fn map<T>(self, make: impl Fn(String, String) -> T) -> Vec<T> {
+        match self {
+            Self::Object(map) => map.into_iter().map(|(k, v)| make(k, v.into())).collect(),
+            Self::List(list) => list
+                .into_iter()
+                .map(|v| make(v.name, v.value.into()))
+                .collect(),
+        }
+    }
+}
+
+/// The usable content of an `acp.json`.
+#[derive(Debug)]
+pub struct AcpConfig {
+    pub path: PathBuf,
+    /// Never empty.
+    pub agents: Vec<ResolvedAgentProfile>,
+    /// Entries that were skipped, and why.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -41,7 +123,7 @@ pub struct ResolvedAgentProfile {
     pub env: HashMap<String, String>,
     pub available: bool,
     /// Session config option values to start with, including `mode` and `model`.
-    pub default_config_options: serde_json::Map<String, Value>,
+    pub default_config_options: Map<String, Value>,
     pub mcp_servers: Vec<McpServer>,
 }
 
@@ -77,22 +159,32 @@ pub fn data_dir() -> PathBuf {
         .join("acp-tui")
 }
 
-pub fn find_binary_in_path(bin: &str) -> Option<PathBuf> {
+/// Finds an executable in `path_var`, or in the `PATH` of this process.
+pub fn find_binary_in_path(bin: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
     let p = Path::new(bin);
     if p.components().count() > 1 {
-        return p.is_file().then(|| p.to_path_buf());
+        return is_executable(p).then(|| p.to_path_buf());
     }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(bin);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    let path_var = path_var
+        .map(OsStr::to_os_string)
+        .or_else(|| std::env::var_os("PATH"))?;
+    std::env::split_paths(&path_var)
+        .map(|dir| dir.join(bin))
+        .find(|candidate| is_executable(candidate))
 }
 
-pub fn expand_tilde(raw: &str) -> PathBuf {
+fn is_executable(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    let has_permission = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 != 0;
+    #[cfg(not(unix))]
+    let has_permission = true;
+    meta.is_file() && has_permission
+}
+
+fn expand_tilde(raw: &str) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/")
         && let Some(home) = dirs::home_dir()
     {
@@ -102,7 +194,7 @@ pub fn expand_tilde(raw: &str) -> PathBuf {
 }
 
 /// Candidate `acp.json` locations, in lookup order.
-pub fn acp_json_candidates(explicit: Option<&Path>) -> Vec<PathBuf> {
+fn acp_json_candidates(explicit: Option<&Path>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(p) = explicit {
         out.push(p.to_path_buf());
@@ -122,77 +214,103 @@ pub fn acp_json_candidates(explicit: Option<&Path>) -> Vec<PathBuf> {
     out
 }
 
-fn env_list(v: Option<&Value>) -> Vec<EnvVariable> {
-    match v {
-        Some(Value::Object(map)) => map
-            .iter()
-            .filter_map(|(k, v)| {
-                v.as_str().map(|s| EnvVariable {
-                    name: k.clone(),
-                    value: s.to_string(),
-                })
-            })
-            .collect(),
-        Some(Value::Array(items)) => items
-            .iter()
-            .filter_map(|i| serde_json::from_value::<EnvVariable>(i.clone()).ok())
-            .collect(),
-        _ => Vec::new(),
+fn expand_tilde_string(raw: &str) -> String {
+    expand_tilde(raw).to_string_lossy().into_owned()
+}
+
+fn parse_mcp_server(value: &Value) -> Result<McpServer> {
+    let entry = McpServerEntry::deserialize(value)?;
+    match entry.kind.as_deref().unwrap_or("stdio") {
+        "stdio" => Ok(McpServer::Stdio {
+            name: entry.name,
+            command: expand_tilde_string(&entry.command.context("missing field `command`")?),
+            args: entry.args.into_iter().map(String::from).collect(),
+            env: entry.env.map(|name, value| EnvVariable { name, value }),
+        }),
+        kind @ ("http" | "sse") => Ok(McpServer::Http {
+            kind: kind.to_string(),
+            name: entry.name,
+            url: entry.url.context("missing field `url`")?,
+            headers: entry.headers.map(|name, value| HttpHeader { name, value }),
+        }),
+        other => bail!("unknown type \"{other}\", expected stdio, http or sse"),
     }
 }
 
-/// Accepts ACP wire format, plus `env` / `headers` given as plain objects.
-fn parse_mcp_server(v: &Value) -> Option<McpServer> {
-    let name = v.get("name")?.as_str()?.to_string();
-    let kind = v.get("type").and_then(|t| t.as_str()).unwrap_or("stdio");
-    if kind == "http" || kind == "sse" {
-        let headers = env_list(v.get("headers"))
-            .into_iter()
-            .map(|e| HttpHeader {
-                name: e.name,
-                value: e.value,
-            })
-            .collect();
-        return Some(McpServer::Http {
-            kind: kind.to_string(),
-            name,
-            url: v.get("url")?.as_str()?.to_string(),
-            headers,
-        });
+/// Parses the valid entries and adds a warning for each of the others.
+fn parse_mcp_servers(
+    entries: &[Value],
+    section: &str,
+    warnings: &mut Vec<String>,
+) -> Vec<McpServer> {
+    let mut servers = Vec::new();
+    for (i, entry) in entries.iter().enumerate() {
+        match parse_mcp_server(entry) {
+            Ok(server) => servers.push(server),
+            Err(e) => {
+                let name = match entry.get("name").and_then(Value::as_str) {
+                    Some(name) => format!("\"{name}\""),
+                    None => format!("#{}", i + 1),
+                };
+                warnings.push(format!("Skipped MCP server {name} in {section}: {e}"));
+            }
+        }
     }
-    Some(McpServer::Stdio {
-        name,
-        command: expand_tilde(v.get("command")?.as_str()?)
-            .to_string_lossy()
-            .into_owned(),
-        args: v
-            .get("args")
-            .and_then(|a| a.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|s| s.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        env: env_list(v.get("env")),
+    servers
+}
+
+/// `base_dir` is where relative paths to agent commands start.
+fn parse_agent(
+    id: &str,
+    value: &Value,
+    base_dir: &Path,
+    global_mcp: &[McpServer],
+    warnings: &mut Vec<String>,
+) -> Result<ResolvedAgentProfile> {
+    let entry = AgentServerEntry::deserialize(value)?;
+    let mut command = expand_tilde(&entry.command);
+    // A bare name is looked up in PATH when the agent is started.
+    if command.components().count() > 1 {
+        command = base_dir.join(command);
+    }
+    let command = command.to_string_lossy().into_owned();
+    let env: HashMap<String, String> = entry
+        .env
+        .into_iter()
+        .map(|(name, value)| (name, value.into()))
+        .collect();
+
+    let mut default_config_options = entry.default_config_options;
+    for (key, value) in [("mode", entry.default_mode), ("model", entry.default_model)] {
+        if let Some(value) = value {
+            default_config_options
+                .entry(key)
+                .or_insert(Value::String(value));
+        }
+    }
+    let mut mcp_servers = global_mcp.to_vec();
+    mcp_servers.extend(parse_mcp_servers(
+        &entry.mcp_servers,
+        &format!("agent \"{id}\""),
+        warnings,
+    ));
+    Ok(ResolvedAgentProfile {
+        id: id.to_string(),
+        available: find_binary_in_path(&command, env.get("PATH").map(OsStr::new)).is_some(),
+        command,
+        args: entry
+            .args
+            .into_iter()
+            .map(|arg| expand_tilde_string(&String::from(arg)))
+            .collect(),
+        env,
+        default_config_options,
+        mcp_servers,
     })
 }
 
-fn default_config_options(entry: &mut AgentServerEntry) -> serde_json::Map<String, Value> {
-    let mut defaults = std::mem::take(&mut entry.default_config_options);
-    for (key, value) in [
-        ("mode", entry.default_mode.take()),
-        ("model", entry.default_model.take()),
-    ] {
-        if let Some(value) = value {
-            defaults.entry(key).or_insert(Value::String(value));
-        }
-    }
-    defaults
-}
-
-/// Loads the agents from the first `acp.json` that exists. Returns the path that was used.
-pub fn load_agents(explicit: Option<&Path>) -> Result<(PathBuf, Vec<ResolvedAgentProfile>)> {
+/// Loads the agents from the first `acp.json` that exists. Invalid entries only cause warnings.
+pub fn load_agents(explicit: Option<&Path>) -> Result<AcpConfig> {
     let candidates = acp_json_candidates(explicit);
     let Some(path) = candidates.iter().find(|p| p.is_file()).cloned() else {
         let list = candidates
@@ -201,57 +319,40 @@ pub fn load_agents(explicit: Option<&Path>) -> Result<(PathBuf, Vec<ResolvedAgen
             .collect::<Vec<_>>()
             .join("\n");
         bail!(
-            "No acp.json found. Looked in:\n{list}\n\nCreate one, for example:\n{}",
-            EXAMPLE_ACP_JSON
+            "No acp.json found. Looked in:\n{list}\n\nCreate one, for example:\n{EXAMPLE_ACP_JSON}"
         );
     };
-    let raw = std::fs::read_to_string(&path)
-        .with_context(|| format!("Cannot read {}", path.display()))?;
+    let raw =
+        fs::read_to_string(&path).with_context(|| format!("Cannot read {}", path.display()))?;
     let parsed: AcpJson = serde_json::from_str(&raw)
         .with_context(|| format!("Invalid JSON in {}", path.display()))?;
+    let absolute = std::path::absolute(&path)?;
+    let base_dir = absolute.parent().unwrap_or(Path::new("/"));
 
-    let global_mcp: Vec<McpServer> = parsed
-        .mcp_servers
-        .iter()
-        .filter_map(parse_mcp_server)
-        .collect();
+    let mut warnings = Vec::new();
+    let global_mcp = parse_mcp_servers(&parsed.mcp_servers, "mcp_servers", &mut warnings);
     let mut agents = Vec::new();
-    for (name, value) in &parsed.agent_servers {
-        let mut entry: AgentServerEntry =
-            serde_json::from_value(value.clone()).with_context(|| {
-                format!(
-                    "Invalid agent_servers entry \"{name}\" in {}",
-                    path.display()
-                )
-            })?;
-        let command = expand_tilde(&entry.command).to_string_lossy().into_owned();
-        let mut mcp = global_mcp.clone();
-        mcp.extend(entry.mcp_servers.iter().filter_map(parse_mcp_server));
-        agents.push(ResolvedAgentProfile {
-            id: name.clone(),
-            available: find_binary_in_path(&command).is_some(),
-            default_config_options: default_config_options(&mut entry),
-            args: entry
-                .args
-                .iter()
-                .map(|a| expand_tilde(a).to_string_lossy().into_owned())
-                .collect(),
-            env: entry.env,
-            command,
-            mcp_servers: mcp,
-        });
+    for (id, value) in &parsed.agent_servers {
+        match parse_agent(id, value, base_dir, &global_mcp, &mut warnings) {
+            Ok(agent) => agents.push(agent),
+            Err(e) => warnings.push(format!("Skipped agent \"{id}\": {e}")),
+        }
     }
     if agents.is_empty() {
-        bail!(
-            "{} has no agent_servers entries. Example:\n{}",
-            path.display(),
-            EXAMPLE_ACP_JSON
-        );
+        let mut message = format!("{} has no usable agent_servers entries.", path.display());
+        for warning in &warnings {
+            message.push_str(&format!("\n  {warning}"));
+        }
+        bail!("{message}\n\nExample:\n{EXAMPLE_ACP_JSON}");
     }
-    Ok((path, agents))
+    Ok(AcpConfig {
+        path,
+        agents,
+        warnings,
+    })
 }
 
-pub const EXAMPLE_ACP_JSON: &str = r#"{
+const EXAMPLE_ACP_JSON: &str = r#"{
   "agent_servers": {
     "Cursor": {
       "command": "/usr/local/bin/cursor-acp",
@@ -292,6 +393,15 @@ pub struct LocalSessionRecord {
     pub updated_at: String,
 }
 
+const PREFS_FILE: &str = "prefs.json";
+const HISTORY_FILE: &str = "history.json";
+const SESSIONS_FILE: &str = "sessions.json";
+const MAX_HISTORY: usize = 500;
+const MAX_SESSIONS: usize = 200;
+
+/// State files that all running instances share.
+///
+/// Saving is best effort: the app works without it, so errors are ignored.
 #[derive(Debug, Clone)]
 pub struct AppStateStore {
     base_dir: PathBuf,
@@ -303,91 +413,261 @@ impl AppStateStore {
     }
 
     pub fn at(base_dir: PathBuf) -> Self {
-        let _ = std::fs::create_dir_all(&base_dir);
+        let _ = fs::create_dir_all(&base_dir);
         Self { base_dir }
     }
 
-    pub fn load_prefs(&self) -> SavedPrefs {
-        let path = self.base_dir.join("prefs.json");
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+    fn load<T: DeserializeOwned + Default>(&self, file: &str) -> T {
+        read_json(&self.base_dir.join(file)).unwrap_or_default()
     }
 
-    pub fn save_prefs(&self, prefs: &SavedPrefs) {
-        let path = self.base_dir.join("prefs.json");
-        if let Ok(json) = serde_json::to_string_pretty(prefs) {
-            let _ = std::fs::write(path, json);
-        }
+    /// Applies `change` to the current content of a file, which another instance may have saved.
+    fn update<T>(&self, file: &str, change: impl FnOnce(&mut T)) -> io::Result<()>
+    where
+        T: DeserializeOwned + Serialize + Default,
+    {
+        // A separate file, because renaming would replace a lock on the state file itself.
+        let lock = File::create(self.base_dir.join("state.lock"))?;
+        // Some file systems have no locks. Saving without one is better than not saving.
+        let _ = lock.lock();
+
+        let path = self.base_dir.join(file);
+        let mut state = match read_json(&path) {
+            Ok(state) => state,
+            Err(e) => {
+                match e.kind() {
+                    io::ErrorKind::NotFound => {}
+                    io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
+                        fs::rename(&path, path.with_extension("json.corrupt"))?;
+                    }
+                    _ => return Err(e),
+                }
+                T::default()
+            }
+        };
+        change(&mut state);
+
+        // Written in full before it replaces the file, so that a crash cannot truncate it.
+        let temp = path.with_extension("json.tmp");
+        fs::write(&temp, serde_json::to_string_pretty(&state)?)?;
+        fs::rename(&temp, &path)
+    }
+
+    pub fn load_prefs(&self) -> SavedPrefs {
+        self.load(PREFS_FILE)
+    }
+
+    pub fn update_prefs(&self, change: impl FnOnce(&mut SavedPrefs)) {
+        let _ = self.update(PREFS_FILE, change);
     }
 
     pub fn load_history(&self) -> Vec<String> {
-        let path = self.base_dir.join("history.json");
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        self.load(HISTORY_FILE)
     }
 
-    pub fn save_history(&self, entries: &[String]) {
-        let path = self.base_dir.join("history.json");
-        let start = entries.len().saturating_sub(500);
-        if let Ok(json) = serde_json::to_string(&entries[start..]) {
-            let _ = std::fs::write(path, json);
-        }
+    pub fn append_history(&self, prompt: &str) {
+        let prompt = prompt.trim();
+        let _ = self.update(HISTORY_FILE, |history: &mut Vec<String>| {
+            if history.last().map(String::as_str) != Some(prompt) {
+                history.push(prompt.to_string());
+            }
+            history.drain(..history.len().saturating_sub(MAX_HISTORY));
+        });
     }
 
     pub fn load_session_records(&self) -> Vec<LocalSessionRecord> {
-        let path = self.base_dir.join("sessions.json");
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        self.load(SESSIONS_FILE)
     }
 
+    /// An empty `title` keeps the title that is already stored.
     pub fn upsert_session_record(&self, agent_id: &str, session_id: &str, cwd: &str, title: &str) {
-        let mut records = self.load_session_records();
-        let now = Utc::now().to_rfc3339();
-        if let Some(existing) = records
-            .iter_mut()
-            .find(|r| r.agent_id == agent_id && r.session_id == session_id)
-        {
-            if !title.trim().is_empty() {
-                existing.title = title.to_string();
-            }
-            existing.cwd = cwd.to_string();
-            existing.updated_at = now;
-        } else {
+        let _ = self.update(SESSIONS_FILE, |records: &mut Vec<LocalSessionRecord>| {
+            let old = records
+                .iter()
+                .position(|r| r.agent_id == agent_id && r.session_id == session_id)
+                .map(|i| records.remove(i));
+            let title = if title.trim().is_empty() {
+                old.map_or_else(|| "New Session".to_string(), |r| r.title)
+            } else {
+                title.to_string()
+            };
             records.insert(
                 0,
                 LocalSessionRecord {
                     agent_id: agent_id.to_string(),
                     session_id: session_id.to_string(),
                     cwd: cwd.to_string(),
-                    title: if title.trim().is_empty() {
-                        "New Session".to_string()
-                    } else {
-                        title.to_string()
-                    },
-                    updated_at: now,
+                    title,
+                    updated_at: Utc::now().to_rfc3339(),
                 },
             );
-        }
-        records.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-        records.truncate(200);
-        let path = self.base_dir.join("sessions.json");
-        if let Ok(json) = serde_json::to_string_pretty(&records) {
-            let _ = std::fs::write(path, json);
-        }
+            records.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            records.truncate(MAX_SESSIONS);
+        });
     }
 
     pub fn remove_session_record(&self, agent_id: &str, session_id: &str) {
-        let mut records = self.load_session_records();
-        records.retain(|r| !(r.agent_id == agent_id && r.session_id == session_id));
-        let path = self.base_dir.join("sessions.json");
-        if let Ok(json) = serde_json::to_string_pretty(&records) {
-            let _ = std::fs::write(path, json);
-        }
+        let _ = self.update(SESSIONS_FILE, |records: &mut Vec<LocalSessionRecord>| {
+            records.retain(|r| r.agent_id != agent_id || r.session_id != session_id);
+        });
+    }
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
+    Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(json: &str) -> (tempfile::TempDir, Result<AcpConfig>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("acp.json");
+        fs::write(&path, json).unwrap();
+        let config = load_agents(Some(&path));
+        (dir, config)
+    }
+
+    #[test]
+    fn invalid_entries_are_skipped_with_a_warning() {
+        let (_dir, config) = load(
+            r#"{
+              "mcp_servers": [{"name": "web", "type": "streamable-http", "url": "http://x"}],
+              "agent_servers": {
+                "Registry": {"type": "registry"},
+                "Good": {
+                  "command": "agent", "args": ["-p", 1], "env": {"PORT": 3000, "DEBUG": true},
+                  "mcp_servers": [
+                    {"name": "db", "command": "db", "args": ["--port", 5], "env": {"N": 1}},
+                    {"name": "typo", "comand": "x"},
+                    {"name": "api", "type": "http", "url": "http://y",
+                     "headers": [{"name": "A", "value": "b"}]}
+                  ]
+                }
+              }
+            }"#,
+        );
+        let config = config.unwrap();
+        assert_eq!(
+            config.warnings,
+            [
+                "Skipped MCP server \"web\" in mcp_servers: \
+                 unknown type \"streamable-http\", expected stdio, http or sse",
+                "Skipped agent \"Registry\": missing field `command`",
+                "Skipped MCP server \"typo\" in agent \"Good\": missing field `command`",
+            ]
+        );
+        let [agent] = &config.agents[..] else {
+            panic!("one agent expected");
+        };
+        assert_eq!(agent.args, ["-p", "1"]);
+        assert_eq!(agent.env["PORT"], "3000");
+        assert_eq!(agent.env["DEBUG"], "true");
+        assert_eq!(
+            serde_json::to_value(&agent.mcp_servers).unwrap(),
+            serde_json::json!([
+                {"name": "db", "command": "db", "args": ["--port", "5"],
+                 "env": [{"name": "N", "value": "1"}]},
+                {"type": "http", "name": "api", "url": "http://y",
+                 "headers": [{"name": "A", "value": "b"}]},
+            ])
+        );
+    }
+
+    #[test]
+    fn a_config_without_usable_agents_says_why() {
+        let (_dir, config) = load(r#"{"agent_servers": {"A": {"type": "registry"}}}"#);
+        let error = config.unwrap_err().to_string();
+        assert!(error.contains("Skipped agent \"A\""), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn availability_matches_what_can_be_started() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, config) = load(
+            r#"{"agent_servers": {
+              "relative": {"command": "./bin/tool"},
+              "not executable": {"command": "./acp.json"},
+              "in PATH of env": {"command": "tool", "env": {"PATH": "BIN"}},
+              "not in PATH": {"command": "tool"}
+            }}"#,
+        );
+        drop(config);
+        let bin = dir.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        fs::write(bin.join("tool"), "").unwrap();
+        fs::set_permissions(bin.join("tool"), fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.path().join("acp.json");
+        let json = fs::read_to_string(&path).unwrap();
+        fs::write(&path, json.replace("BIN", bin.to_str().unwrap())).unwrap();
+
+        let agents = load_agents(Some(&path)).unwrap().agents;
+        let available: Vec<bool> = agents.iter().map(|a| a.available).collect();
+        assert_eq!(available, [true, false, true, false]);
+        assert!(Path::new(&agents[0].command).is_absolute());
+        assert_eq!(agents[2].command, "tool");
+    }
+
+    #[test]
+    fn instances_keep_what_others_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = || AppStateStore::at(dir.path().to_path_buf());
+        let (a, b) = (store(), store());
+        a.append_history("one");
+        b.append_history(" two\n");
+        b.append_history("two");
+        a.append_history("three");
+        assert_eq!(store().load_history(), ["one", "two", "three"]);
+
+        a.update_prefs(|p| p.theme = Some("nord".into()));
+        b.update_prefs(|p| p.show_sidebar = Some(false));
+        let prefs = store().load_prefs();
+        assert_eq!(prefs.theme.as_deref(), Some("nord"));
+        assert_eq!(prefs.show_sidebar, Some(false));
+
+        a.upsert_session_record("x", "s1", "/a", "Title");
+        b.upsert_session_record("x", "s2", "/a", "");
+        a.upsert_session_record("x", "s1", "/a", "");
+        let titles: Vec<String> = store()
+            .load_session_records()
+            .into_iter()
+            .map(|r| r.title)
+            .collect();
+        assert_eq!(titles, ["Title", "New Session"]);
+        a.remove_session_record("x", "s1");
+        assert_eq!(store().load_session_records().len(), 1);
+    }
+
+    #[test]
+    fn history_keeps_the_latest_prompts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AppStateStore::at(dir.path().to_path_buf());
+        let full: Vec<String> = (0..MAX_HISTORY).map(|i| i.to_string()).collect();
+        fs::write(
+            dir.path().join(HISTORY_FILE),
+            serde_json::to_string(&full).unwrap(),
+        )
+        .unwrap();
+        store.append_history("new");
+        let history = store.load_history();
+        assert_eq!(history.len(), MAX_HISTORY);
+        assert_eq!(
+            (history[0].as_str(), history[MAX_HISTORY - 1].as_str()),
+            ("1", "new")
+        );
+    }
+
+    #[test]
+    fn a_corrupt_file_is_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AppStateStore::at(dir.path().to_path_buf());
+        fs::write(dir.path().join(HISTORY_FILE), r#"["old", "trunc"#).unwrap();
+        assert!(store.load_history().is_empty());
+        store.append_history("new");
+        assert_eq!(store.load_history(), ["new"]);
+        let kept = fs::read_to_string(dir.path().join("history.json.corrupt")).unwrap();
+        assert!(kept.contains("old"));
     }
 }

@@ -120,25 +120,25 @@ impl App {
     }
 
     pub(super) fn save_last_mode(&mut self, mode_id: &str) {
-        let key = &self.profile.id;
-        if self.prefs.last_mode_by_agent.get(key).map(String::as_str) == Some(mode_id) {
+        let key = self.profile.id.clone();
+        if self.prefs.last_mode_by_agent.get(&key).map(String::as_str) == Some(mode_id) {
             return;
         }
-        self.prefs
-            .last_mode_by_agent
-            .insert(key.clone(), mode_id.to_string());
-        self.store.save_prefs(&self.prefs);
+        self.update_prefs(|p| {
+            p.last_mode_by_agent
+                .insert(key.clone(), mode_id.to_string());
+        });
     }
 
     pub(super) fn save_last_model(&mut self, model_id: &str) {
-        let key = &self.profile.id;
-        if self.prefs.last_model_by_agent.get(key).map(String::as_str) == Some(model_id) {
+        let key = self.profile.id.clone();
+        if self.prefs.last_model_by_agent.get(&key).map(String::as_str) == Some(model_id) {
             return;
         }
-        self.prefs
-            .last_model_by_agent
-            .insert(key.clone(), model_id.to_string());
-        self.store.save_prefs(&self.prefs);
+        self.update_prefs(|p| {
+            p.last_model_by_agent
+                .insert(key.clone(), model_id.to_string());
+        });
     }
 
     pub fn set_config_select(&mut self, config_id: String, value: String) -> bool {

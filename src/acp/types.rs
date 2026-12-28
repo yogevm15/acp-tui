@@ -1,6 +1,11 @@
-use serde::de::Deserializer;
+//! ACP wire types.
+//!
+//! Decoding is as forgiving as the official schema: a malformed optional field counts as absent
+//! and a malformed list item is skipped, so that one odd value does not cost a whole message.
+
+use serde::de::{DeserializeOwned, Deserializer};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::HashMap;
 
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -10,30 +15,70 @@ pub const ERR_INVALID_PARAMS: i64 = -32602;
 pub const ERR_INTERNAL_ERROR: i64 = -32603;
 pub const ERR_AUTH_REQUIRED: i64 = -32000;
 pub const ERR_RESOURCE_NOT_FOUND: i64 = -32002;
+pub const ERR_REQUEST_CANCELLED: i64 = -32800;
 
-pub fn deserialize_optional_usize<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+/// Treats `null` and malformed values like an absent field.
+fn lenient<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+/// Skips malformed items. `None` if the value is not a list.
+fn lenient_opt_list<'de, D, T>(deserializer: D) -> Result<Option<Vec<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let items: Option<Vec<Value>> = lenient(deserializer)?;
+    Ok(items.map(|items| {
+        items
+            .into_iter()
+            .filter_map(|item| serde_json::from_value(item).ok())
+            .collect()
+    }))
+}
+
+/// Skips malformed items. Empty if the value is not a list.
+fn lenient_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    lenient_opt_list(deserializer).map(Option::unwrap_or_default)
+}
+
+/// Accepts `null` for the default value but still rejects malformed values.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Option::deserialize(deserializer).map(Option::unwrap_or_default)
+}
+
+/// A capability that is announced as an object. `false` means the same as no capability.
+fn capability<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Ok(Option::deserialize(deserializer)?.filter(|v| *v != Value::Bool(false)))
+}
+
+/// Accepts whole numbers that were written as a float or a string.
+fn deserialize_optional_usize<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let val = Option::<Value>::deserialize(deserializer)?;
-    match val {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => {
-            if let Some(u) = n.as_u64() {
-                Ok(Some(u as usize))
-            } else if let Some(f) = n.as_f64() {
-                if f.is_finite() && f >= 0.0 {
-                    Ok(Some(f as usize))
-                } else {
-                    Ok(None)
-                }
-            } else {
-                Ok(None)
-            }
-        }
-        Some(Value::String(s)) => Ok(s.trim().parse::<usize>().ok()),
-        _ => Ok(None),
-    }
+    Ok(match Value::deserialize(deserializer)? {
+        Value::Number(n) => n.as_u64().map(|u| u as usize).or_else(|| {
+            n.as_f64()
+                .filter(|f| f.is_finite() && *f >= 0.0)
+                .map(|f| f as usize)
+        }),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -95,6 +140,14 @@ impl RpcError {
         }
     }
 
+    pub fn request_cancelled() -> Self {
+        Self {
+            code: ERR_REQUEST_CANCELLED,
+            message: "Request cancelled".to_string(),
+            data: None,
+        }
+    }
+
     pub fn resource_not_found(uri: &str) -> Self {
         Self {
             code: ERR_RESOURCE_NOT_FOUND,
@@ -131,12 +184,12 @@ impl RpcError {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Implementation {
     pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "lenient")]
     pub title: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub version: String,
 }
 
@@ -153,125 +206,18 @@ impl Implementation {
 // Initialization & Capabilities
 // ============================================================================
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct InitializeRequest {
-    pub protocol_version: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub client_capabilities: Option<ClientCapabilities>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub client_info: Option<Implementation>,
-    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
-    pub meta: Option<Value>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClientCapabilities {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fs: Option<FileSystemCapabilities>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub terminal: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session: Option<ClientSessionCapabilities>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub subagents: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub plan: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub auth: Option<AuthCapabilities>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub elicitation: Option<ElicitationCapabilities>,
-    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
-    pub meta: Option<Value>,
-}
-
-impl ClientCapabilities {
-    pub fn full_tui() -> Self {
-        Self {
-            fs: Some(FileSystemCapabilities {
-                read_text_file: Some(true),
-                write_text_file: Some(true),
-            }),
-            terminal: Some(true),
-            session: Some(ClientSessionCapabilities {
-                compaction: Some(serde_json::json!({})),
-                config_options: Some(SessionConfigOptionsCapabilities {
-                    boolean: Some(serde_json::json!({})),
-                }),
-                notices: Some(serde_json::json!({})),
-            }),
-            subagents: Some(serde_json::json!({})),
-            plan: Some(serde_json::json!({})),
-            auth: Some(AuthCapabilities {
-                terminal: Some(true),
-            }),
-            elicitation: Some(ElicitationCapabilities {
-                form: Some(serde_json::json!({})),
-                url: Some(serde_json::json!({})),
-            }),
-            meta: Some(serde_json::json!({
-                "terminal_output": true
-            })),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FileSystemCapabilities {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub read_text_file: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub write_text_file: Option<bool>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClientSessionCapabilities {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub compaction: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub config_options: Option<SessionConfigOptionsCapabilities>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub notices: Option<Value>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionConfigOptionsCapabilities {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub boolean: Option<Value>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AuthCapabilities {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub terminal: Option<bool>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ElicitationCapabilities {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub form: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub url: Option<Value>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InitializeResponse {
     #[serde(default = "default_protocol_version")]
     pub protocol_version: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub agent_capabilities: AgentCapabilities,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_list")]
     pub auth_methods: Vec<AuthMethod>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub agent_info: Option<Implementation>,
-    #[serde(rename = "_meta", default)]
+    #[serde(rename = "_meta")]
     pub meta: Option<Value>,
 }
 
@@ -290,23 +236,19 @@ impl InitializeResponse {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentCapabilities {
-    #[serde(default, alias = "load_session")]
+    #[serde(default, alias = "load_session", deserialize_with = "lenient")]
     pub load_session: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub prompt_capabilities: PromptCapabilities,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub mcp_capabilities: McpCapabilities,
-    #[serde(default)]
-    pub session_capabilities: SessionCapabilities,
-    #[serde(default)]
-    pub auth: Option<AgentAuthCapabilities>,
-    #[serde(default)]
-    pub providers: Option<Value>,
-    #[serde(rename = "_meta", default)]
-    pub meta: Option<Value>,
+    #[serde(default, deserialize_with = "lenient")]
+    session_capabilities: SessionCapabilities,
+    #[serde(default, deserialize_with = "lenient")]
+    auth: AgentAuthCapabilities,
 }
 
 impl AgentCapabilities {
@@ -344,72 +286,62 @@ impl AgentCapabilities {
     }
 
     pub fn supports_logout(&self) -> bool {
-        self.auth.as_ref().and_then(|a| a.logout.as_ref()).is_some()
+        self.auth.logout.is_some()
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptCapabilities {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub image: bool,
-    #[serde(default)]
-    pub audio: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub embedded_context: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct McpCapabilities {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub http: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub sse: bool,
-    #[serde(default)]
-    pub acp: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SessionCapabilities {
-    #[serde(default)]
-    pub list: Option<Value>,
-    #[serde(default)]
-    pub delete: Option<Value>,
-    #[serde(default)]
-    pub additional_directories: Option<Value>,
-    #[serde(default)]
-    pub system_prompt: Option<Value>,
-    #[serde(default)]
-    pub fork: Option<Value>,
-    #[serde(default)]
-    pub resume: Option<Value>,
-    #[serde(default)]
-    pub close: Option<Value>,
-    #[serde(rename = "_meta", default)]
-    pub meta: Option<Value>,
+struct SessionCapabilities {
+    #[serde(default, deserialize_with = "capability")]
+    list: Option<Value>,
+    #[serde(default, deserialize_with = "capability")]
+    delete: Option<Value>,
+    #[serde(default, deserialize_with = "capability")]
+    additional_directories: Option<Value>,
+    #[serde(default, deserialize_with = "capability")]
+    fork: Option<Value>,
+    #[serde(default, deserialize_with = "capability")]
+    resume: Option<Value>,
+    #[serde(default, deserialize_with = "capability")]
+    close: Option<Value>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentAuthCapabilities {
-    #[serde(default)]
-    pub logout: Option<Value>,
+#[derive(Debug, Clone, Default, Deserialize)]
+struct AgentAuthCapabilities {
+    #[serde(default, deserialize_with = "capability")]
+    logout: Option<Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct AuthMethod {
     pub id: String,
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub description: Option<String>,
     /// `"terminal"` for interactive CLI subcommand login, or omitted/`"agent"` for RPC `authenticate`.
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type")]
     pub kind: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub args: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub env: HashMap<String, String>,
 }
 
@@ -429,13 +361,13 @@ pub struct EnvVariable {
     pub value: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct HttpHeader {
     pub name: String,
     pub value: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum McpServer {
     Http {
@@ -443,15 +375,12 @@ pub enum McpServer {
         kind: String, // "http" or "sse"
         name: String,
         url: String,
-        #[serde(default)]
         headers: Vec<HttpHeader>,
     },
     Stdio {
         name: String,
         command: String,
-        #[serde(default)]
         args: Vec<String>,
-        #[serde(default)]
         env: Vec<EnvVariable>,
     },
 }
@@ -488,17 +417,16 @@ pub struct SessionSetupRequest {
 #[serde(rename_all = "camelCase")]
 pub struct SessionSetupResponse {
     /// Present for `session/new` and `session/fork`.
-    #[serde(default)]
     pub session_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub modes: Option<SessionModeState>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub models: Option<LegacySessionModels>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_opt_list")]
     pub config_options: Option<Vec<SessionConfigOption>>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListSessionsRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -507,84 +435,79 @@ pub struct ListSessionsRequest {
     pub cursor: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListSessionsResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_list")]
     pub sessions: Vec<SessionInfo>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub next_cursor: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionInfo {
     pub session_id: String,
     pub cwd: String,
-    #[serde(default)]
-    pub additional_directories: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub title: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub updated_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionModeState {
     pub current_mode_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_list")]
     pub available_modes: Vec<SessionMode>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Deserialize)]
 pub struct SessionMode {
     pub id: String,
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub description: Option<String>,
 }
 
 /// Pre-ACP-1.4 `models` structure still emitted by many ACP agents (`claude-code-acp`, `codex-acp`, `cursor-acp`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LegacySessionModels {
     pub current_model_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_list")]
     pub available_models: Vec<LegacyModelInfo>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LegacyModelInfo {
     pub model_id: String,
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub description: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionConfigSelectOption {
     pub value: String,
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub description: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "lenient")]
     pub group_name: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Deserialize)]
 pub struct SessionConfigSelectGroup {
-    pub group: String,
     pub name: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "lenient_list")]
     pub options: Vec<SessionConfigSelectOption>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum RawSelectOptions {
     Flat(Vec<SessionConfigSelectOption>),
@@ -618,31 +541,35 @@ impl RawSelectOptions {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigOptionKind {
+    #[default]
+    Select,
+    Boolean,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionConfigOption {
     pub id: String,
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub description: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub category: Option<String>,
-    #[serde(rename = "type", default = "default_select_type")]
-    pub kind: String, // "select" or "boolean"
-    /// String for `"select"`, bool for `"boolean"`.
+    #[serde(rename = "type", default)]
+    pub kind: ConfigOptionKind,
+    /// String for select options, bool for boolean ones.
     #[serde(default)]
     pub current_value: Value,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub options: RawSelectOptions,
-}
-
-fn default_select_type() -> String {
-    "select".to_string()
 }
 
 impl SessionConfigOption {
     pub fn is_boolean(&self) -> bool {
-        self.kind == "boolean" || self.current_value.is_boolean()
+        self.kind == ConfigOptionKind::Boolean || self.current_value.is_boolean()
     }
 
     pub fn current_bool(&self) -> Option<bool> {
@@ -681,10 +608,10 @@ impl SessionConfigOption {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetSessionConfigOptionResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_list")]
     pub config_options: Vec<SessionConfigOption>,
 }
 
@@ -693,21 +620,23 @@ pub struct SetSessionConfigOptionResponse {
 // ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum ContentBlock {
     Text {
         text: String,
     },
     Image {
         data: String,
-        #[serde(rename = "mimeType")]
         mime_type: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         uri: Option<String>,
     },
     Audio {
         data: String,
-        #[serde(rename = "mimeType")]
         mime_type: String,
     },
     ResourceLink {
@@ -717,7 +646,7 @@ pub enum ContentBlock {
         title: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         description: Option<String>,
-        #[serde(rename = "mimeType", skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         mime_type: Option<String>,
     },
     Resource {
@@ -768,36 +697,28 @@ pub struct EmbeddedResourceContents {
     pub blob: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptResponse {
     #[serde(default = "default_stop_reason")]
     pub stop_reason: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub usage: Option<Usage>,
-    #[serde(rename = "_meta", default)]
-    pub meta: Option<Value>,
 }
 
 fn default_stop_reason() -> String {
     "end_turn".to_string()
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Usage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub total_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub input_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub output_tokens: u64,
-    #[serde(default)]
-    pub thought_tokens: Option<u64>,
-    #[serde(default)]
-    pub cached_read_tokens: Option<u64>,
-    #[serde(default)]
-    pub cached_write_tokens: Option<u64>,
 }
 
 // ============================================================================
@@ -806,28 +727,17 @@ pub struct Usage {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RawSessionNotification {
-    pub session_id: String,
-    pub update: Value,
-}
-
-#[derive(Debug, Clone)]
 pub struct SessionNotification {
     pub session_id: String,
     pub update: SessionUpdate,
 }
 
-impl RawSessionNotification {
-    pub fn into_typed(self) -> SessionNotification {
-        let update = SessionUpdate::from_value(self.update);
-        SessionNotification {
-            session_id: self.session_id,
-            update,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(
+    tag = "sessionUpdate",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum SessionUpdate {
     UserMessageChunk(ContentChunk),
     AgentMessageChunk(ContentChunk),
@@ -838,12 +748,14 @@ pub enum SessionUpdate {
     PlanUpdate(PlanUpdateEvent),
     PlanRemoved,
     AvailableCommandsUpdate {
+        #[serde(default, deserialize_with = "lenient_list")]
         available_commands: Vec<AvailableCommand>,
     },
     CurrentModeUpdate {
         current_mode_id: String,
     },
     ConfigOptionUpdate {
+        #[serde(default, deserialize_with = "lenient_list")]
         config_options: Vec<SessionConfigOption>,
     },
     SessionInfoUpdate(SessionInfoUpdateEvent),
@@ -857,6 +769,7 @@ pub enum SessionUpdate {
     SubagentUpdate(SubagentUpdateEvent),
     SessionMessage(SessionMessageEvent),
     SessionMessageChunk(SessionMessageChunkEvent),
+    #[serde(other)]
     Unknown,
 }
 
@@ -872,116 +785,17 @@ impl SessionUpdate {
                 | Self::UsageUpdate(_)
         )
     }
-
-    pub fn from_value(v: Value) -> Self {
-        let kind = v
-            .get("sessionUpdate")
-            .and_then(|s| s.as_str())
-            .unwrap_or("unknown")
-            .to_string();
-
-        match kind.as_str() {
-            "user_message_chunk" => serde_json::from_value::<ContentChunk>(v.clone())
-                .map(SessionUpdate::UserMessageChunk)
-                .unwrap_or(SessionUpdate::Unknown),
-            "agent_message_chunk" => serde_json::from_value::<ContentChunk>(v.clone())
-                .map(SessionUpdate::AgentMessageChunk)
-                .unwrap_or(SessionUpdate::Unknown),
-            "agent_thought_chunk" => serde_json::from_value::<ContentChunk>(v.clone())
-                .map(SessionUpdate::AgentThoughtChunk)
-                .unwrap_or(SessionUpdate::Unknown),
-            "tool_call" => serde_json::from_value::<ToolCallEvent>(v.clone())
-                .map(SessionUpdate::ToolCall)
-                .unwrap_or(SessionUpdate::Unknown),
-            "tool_call_update" => serde_json::from_value::<ToolCallUpdateEvent>(v.clone())
-                .map(SessionUpdate::ToolCallUpdate)
-                .unwrap_or(SessionUpdate::Unknown),
-            "plan" => serde_json::from_value::<PlanEvent>(v.clone())
-                .map(SessionUpdate::Plan)
-                .unwrap_or(SessionUpdate::Unknown),
-            "plan_update" => serde_json::from_value::<PlanUpdateEvent>(v.clone())
-                .map(SessionUpdate::PlanUpdate)
-                .unwrap_or(SessionUpdate::Unknown),
-            "plan_removed" => SessionUpdate::PlanRemoved,
-            "available_commands_update" => {
-                let available_commands = v
-                    .get("availableCommands")
-                    .cloned()
-                    .and_then(|c| serde_json::from_value::<Vec<AvailableCommand>>(c).ok())
-                    .unwrap_or_default();
-                SessionUpdate::AvailableCommandsUpdate { available_commands }
-            }
-            "current_mode_update" => {
-                let current_mode_id = v
-                    .get("currentModeId")
-                    .and_then(|m| m.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                SessionUpdate::CurrentModeUpdate { current_mode_id }
-            }
-            "config_option_update" => {
-                let config_options = v
-                    .get("configOptions")
-                    .cloned()
-                    .and_then(|c| serde_json::from_value::<Vec<SessionConfigOption>>(c).ok())
-                    .unwrap_or_default();
-                SessionUpdate::ConfigOptionUpdate { config_options }
-            }
-            "session_info_update" => serde_json::from_value::<SessionInfoUpdateEvent>(v.clone())
-                .map(SessionUpdate::SessionInfoUpdate)
-                .unwrap_or(SessionUpdate::Unknown),
-            "usage_update" => serde_json::from_value::<UsageUpdateEvent>(v.clone())
-                .map(SessionUpdate::UsageUpdate)
-                .unwrap_or(SessionUpdate::Unknown),
-            "notice" => serde_json::from_value::<NoticeEvent>(v.clone())
-                .map(SessionUpdate::Notice)
-                .unwrap_or(SessionUpdate::Unknown),
-            "compaction_update" => serde_json::from_value::<CompactionUpdateEvent>(v.clone())
-                .map(SessionUpdate::CompactionUpdate)
-                .unwrap_or(SessionUpdate::Unknown),
-            "compaction_summary_chunk" => {
-                let compaction_id = v
-                    .get("compactionId")
-                    .and_then(|c| c.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let content = v
-                    .get("content")
-                    .cloned()
-                    .and_then(|c| serde_json::from_value::<ContentBlock>(c).ok())
-                    .unwrap_or(ContentBlock::Unknown);
-                SessionUpdate::CompactionSummaryChunk {
-                    compaction_id,
-                    content,
-                }
-            }
-            "subagent_update" => serde_json::from_value::<SubagentUpdateEvent>(v.clone())
-                .map(SessionUpdate::SubagentUpdate)
-                .unwrap_or(SessionUpdate::Unknown),
-            "session_message" => serde_json::from_value::<SessionMessageEvent>(v.clone())
-                .map(SessionUpdate::SessionMessage)
-                .unwrap_or(SessionUpdate::Unknown),
-            "session_message_chunk" => {
-                serde_json::from_value::<SessionMessageChunkEvent>(v.clone())
-                    .map(SessionUpdate::SessionMessageChunk)
-                    .unwrap_or(SessionUpdate::Unknown)
-            }
-            _ => SessionUpdate::Unknown,
-        }
-    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContentChunk {
     pub content: ContentBlock,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub message_id: Option<String>,
-    #[serde(rename = "_meta", default)]
-    pub meta: Option<Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCallLocation {
     pub path: String,
@@ -989,188 +803,175 @@ pub struct ToolCallLocation {
     pub line: Option<usize>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum ToolCallContent {
     Content {
         content: ContentBlock,
     },
     Diff {
         path: String,
-        #[serde(rename = "oldText", default)]
+        #[serde(default, deserialize_with = "lenient")]
         old_text: Option<String>,
-        #[serde(rename = "newText", default)]
+        #[serde(default)]
         new_text: String,
     },
     Terminal {
-        #[serde(rename = "terminalId")]
         terminal_id: String,
     },
     #[serde(other)]
     Unknown,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCallEvent {
     pub tool_call_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub kind: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub status: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_list")]
     pub content: Vec<ToolCallContent>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_list")]
     pub locations: Vec<ToolCallLocation>,
-    #[serde(default)]
     pub raw_input: Option<Value>,
-    #[serde(default)]
     pub raw_output: Option<Value>,
-    #[serde(rename = "_meta", default)]
+    #[serde(rename = "_meta")]
     pub meta: Option<Value>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCallUpdateEvent {
     pub tool_call_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub title: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub kind: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub status: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_opt_list")]
     pub content: Option<Vec<ToolCallContent>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_opt_list")]
     pub locations: Option<Vec<ToolCallLocation>>,
-    #[serde(default)]
     pub raw_input: Option<Value>,
-    #[serde(default)]
     pub raw_output: Option<Value>,
-    #[serde(rename = "_meta", default)]
+    #[serde(rename = "_meta")]
     pub meta: Option<Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanEntry {
     pub content: String,
-    #[serde(default = "default_medium_priority")]
-    pub priority: String,
     #[serde(default = "default_pending_status")]
     pub status: String,
-}
-
-fn default_medium_priority() -> String {
-    "medium".to_string()
 }
 
 fn default_pending_status() -> String {
     "pending".to_string()
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanEvent {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_list")]
     pub entries: Vec<PlanEntry>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanUpdateEvent {
     pub plan: PlanUpdateContent,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum PlanUpdateContent {
     Items {
-        #[serde(rename = "planId")]
-        plan_id: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "lenient_list")]
         entries: Vec<PlanEntry>,
     },
     File {
-        #[serde(rename = "planId")]
-        plan_id: String,
         uri: String,
     },
     Markdown {
-        #[serde(rename = "planId")]
-        plan_id: String,
         content: String,
     },
     #[serde(other)]
     Unknown,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AvailableCommand {
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub description: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub input: Option<AvailableCommandInput>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AvailableCommandInput {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub hint: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionInfoUpdateEvent {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub title: Option<String>,
-    #[serde(default)]
-    pub updated_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Cost {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub amount: f64,
     #[serde(default = "default_usd")]
     pub currency: String,
-    #[serde(rename = "_meta", default)]
-    pub meta: Option<Value>,
 }
 
 fn default_usd() -> String {
     "USD".to_string()
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageUpdateEvent {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub used: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub size: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub cost: Option<Cost>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NoticeEvent {
     #[serde(default = "default_info_severity")]
     pub severity: String,
     pub title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub description: Option<String>,
 }
 
@@ -1178,48 +979,47 @@ fn default_info_severity() -> String {
     "info".to_string()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompactionUpdateEvent {
     pub compaction_id: String,
     pub status: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_opt_list")]
     pub summary: Option<Vec<ContentBlock>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubagentUpdateEvent {
     pub session_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub title: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub description: Option<String>,
-    #[serde(default)]
     pub state: Option<Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionMessageEvent {
     pub message_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub sender_session_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub recipient_session_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_opt_list")]
     pub content: Option<Vec<ContentBlock>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionMessageChunkEvent {
     pub message_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub sender_session_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub recipient_session_id: Option<String>,
     pub content: ContentBlock,
 }
@@ -1228,7 +1028,7 @@ pub struct SessionMessageChunkEvent {
 // Client-side Requests (Sent by Agent to TUI Client)
 // ============================================================================
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PermissionOption {
     pub option_id: String,
@@ -1237,35 +1037,35 @@ pub struct PermissionOption {
     pub kind: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestPermissionRequest {
     pub session_id: String,
     pub tool_call: ToolCallUpdateEvent,
     pub options: Vec<PermissionOption>,
-    #[serde(rename = "_meta", default)]
-    pub meta: Option<Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
+#[derive(Debug, Clone, Serialize)]
+#[serde(
+    tag = "outcome",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum RequestPermissionOutcome {
     Cancelled,
-    Selected {
-        #[serde(rename = "optionId")]
-        option_id: String,
-    },
+    Selected { option_id: String },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestPermissionResponse {
     pub outcome: RequestPermissionOutcome,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadTextFileRequest {
+    #[allow(dead_code)]
     pub session_id: String,
     pub path: String,
     #[serde(default, deserialize_with = "deserialize_optional_usize")]
@@ -1274,53 +1074,55 @@ pub struct ReadTextFileRequest {
     pub limit: Option<usize>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadTextFileResponse {
     pub content: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WriteTextFileRequest {
+    #[allow(dead_code)]
     pub session_id: String,
     pub path: String,
     pub content: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WriteTextFileResponse {}
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateTerminalRequest {
+    #[allow(dead_code)]
     pub session_id: String,
     pub command: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub args: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub env: Vec<EnvVariable>,
-    #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default, deserialize_with = "deserialize_optional_usize")]
     pub output_byte_limit: Option<usize>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateTerminalResponse {
     pub terminal_id: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalIdRequest {
+    #[allow(dead_code)]
     pub session_id: String,
     pub terminal_id: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalExitStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1329,7 +1131,7 @@ pub struct TerminalExitStatus {
     pub signal: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalOutputResponse {
     pub output: String,
@@ -1338,42 +1140,145 @@ pub struct TerminalOutputResponse {
     pub exit_status: Option<TerminalExitStatus>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateElicitationRequest {
     #[serde(default)]
     pub mode: String, // "form" or "url"
     pub message: String,
-    #[serde(default)]
     pub session_id: Option<String>,
-    #[serde(default)]
-    pub tool_call_id: Option<String>,
-    #[serde(default)]
-    pub elicitation_id: Option<String>,
-    #[serde(default)]
     pub url: Option<String>,
-    #[serde(default, alias = "requestedSchema")]
+    #[serde(rename = "requestedSchema", alias = "schema")]
     pub schema: Option<ElicitationSchema>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ElicitationSchema {
     #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub properties: HashMap<String, Value>,
-    #[serde(default)]
+    pub properties: Map<String, Value>,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub required: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateElicitationResponse {
     /// `"accept"`, `"decline"`, or `"cancel"`
     pub action: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<HashMap<String, Value>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn decode<T: DeserializeOwned>(value: Value) -> T {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn malformed_parts_of_an_update_do_not_cost_the_rest() {
+        let update = decode(json!({
+            "sessionUpdate": "tool_call", "toolCallId": "t", "title": "Read", "kind": null,
+            "content": [
+                { "type": "content", "content": { "type": "image", "data": "x" } },
+                { "type": "diff", "path": "/a", "oldText": null, "newText": "n" },
+            ],
+            "locations": null,
+        }));
+        let SessionUpdate::ToolCall(call) = update else {
+            panic!("unexpected {update:?}");
+        };
+        assert_eq!((call.title.as_str(), call.kind), ("Read", None));
+        assert!(matches!(call.content[..], [ToolCallContent::Diff { .. }]));
+        assert!(call.locations.is_empty());
+
+        let update = decode(json!({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [{ "name": "a", "description": null }, { "description": "?" }],
+        }));
+        let SessionUpdate::AvailableCommandsUpdate { available_commands } = update else {
+            panic!("unexpected {update:?}");
+        };
+        assert_eq!(available_commands.len(), 1);
+        assert_eq!(available_commands[0].name, "a");
+    }
+
+    #[test]
+    fn null_in_a_tool_update_means_unchanged() {
+        let update: ToolCallUpdateEvent =
+            decode(json!({ "toolCallId": "t", "content": null, "locations": [] }));
+        assert!(update.content.is_none());
+        assert!(update.locations.is_some_and(|l| l.is_empty()));
+    }
+
+    #[test]
+    fn an_update_without_its_required_fields_is_an_error() {
+        for update in [
+            json!({ "sessionUpdate": "tool_call" }),
+            json!({ "sessionUpdate": "current_mode_update" }),
+            json!({}),
+        ] {
+            assert!(serde_json::from_value::<SessionUpdate>(update).is_err());
+        }
+        assert!(matches!(
+            decode(json!({ "sessionUpdate": "plan_removed", "planId": "p" })),
+            SessionUpdate::PlanRemoved
+        ));
+    }
+
+    #[test]
+    fn a_session_opens_despite_unknown_settings() {
+        let setup: SessionSetupResponse = decode(json!({
+            "sessionId": "s",
+            "modes": { "currentModeId": "a", "availableModes": null },
+            "models": { "availableModels": 3 },
+            "configOptions": [
+                { "id": "range", "name": "Range", "type": "slider", "options": { "max": 3 } },
+                { "id": "on", "name": "On", "type": "boolean", "currentValue": true },
+            ],
+        }));
+        assert!(setup.modes.unwrap().available_modes.is_empty());
+        assert!(setup.models.is_none());
+        let options = setup.config_options.unwrap();
+        assert_eq!(options.len(), 1);
+        assert!(options[0].is_boolean());
+    }
+
+    #[test]
+    fn capabilities_are_objects() {
+        let init: InitializeResponse = decode(json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "loadSession": null,
+                "promptCapabilities": { "image": true, "embeddedContext": "?" },
+                "sessionCapabilities": { "list": {}, "fork": null, "close": false },
+            },
+            "authMethods": [{ "id": "no-name" }, { "id": "a", "name": "A", "args": null }],
+        }));
+        let caps = init.agent_capabilities;
+        assert!(caps.supports_list_sessions());
+        assert!(!caps.supports_fork_session() && !caps.supports_close_session());
+        assert!(caps.prompt_capabilities.image && !caps.load_session);
+        assert_eq!(init.auth_methods.len(), 1);
+    }
+
+    #[test]
+    fn form_fields_keep_their_order() {
+        let request: CreateElicitationRequest = decode(json!({
+            "mode": "form", "message": "?", "sessionId": "s",
+            "requestedSchema": {
+                "type": "object",
+                "properties": { "name": {}, "email": {}, "address": {} },
+                "required": null,
+            },
+        }));
+        let schema = request.schema.unwrap();
+        assert!(schema.required.is_empty());
+        let names: Vec<&String> = schema.properties.keys().collect();
+        assert_eq!(names, ["name", "email", "address"]);
+    }
 }

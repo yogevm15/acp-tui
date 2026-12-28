@@ -279,7 +279,6 @@ impl App {
             .map(|r| SessionInfo {
                 session_id: r.session_id,
                 cwd: r.cwd,
-                additional_directories: Vec::new(),
                 title: Some(r.title),
                 updated_at: Some(r.updated_at),
             })
