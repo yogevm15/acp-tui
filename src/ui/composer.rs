@@ -576,7 +576,8 @@ impl Composer {
             }
         }
         let query = &prefix[at_pos + 1..];
-        if query.contains(char::is_whitespace) || query.chars().any(|c| self.pastes.contains_key(&c))
+        if query.contains(char::is_whitespace)
+            || query.chars().any(|c| self.pastes.contains_key(&c))
         {
             return None;
         }
@@ -675,7 +676,11 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i64> {
     // Fast exact substring bonus
     let q_str: String = q_lower.iter().collect();
     let c_str: String = c_lower.iter().collect();
-    let basename = candidate.rsplit('/').next().unwrap_or(candidate).to_lowercase();
+    let basename = candidate
+        .rsplit('/')
+        .next()
+        .unwrap_or(candidate)
+        .to_lowercase();
 
     if basename == q_str {
         return Some(10_000);
@@ -701,7 +706,12 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i64> {
             if prev_match_idx == Some(ci.saturating_sub(1)) {
                 score += 25;
             }
-            if ci == 0 || matches!(c_lower.get(ci.saturating_sub(1)), Some('/' | '_' | '-' | '.')) {
+            if ci == 0
+                || matches!(
+                    c_lower.get(ci.saturating_sub(1)),
+                    Some('/' | '_' | '-' | '.')
+                )
+            {
                 score += 30;
             }
             prev_match_idx = Some(ci);
@@ -874,10 +884,7 @@ pub fn build_prompt_blocks(
             let sliced = if let Some((start, end_opt)) = line_range {
                 let all_lines: Vec<&str> = content.lines().collect();
                 let s_idx = start.saturating_sub(1).min(all_lines.len());
-                let e_idx = end_opt
-                    .unwrap_or(start)
-                    .min(all_lines.len())
-                    .max(s_idx);
+                let e_idx = end_opt.unwrap_or(start).min(all_lines.len()).max(s_idx);
                 all_lines[s_idx..e_idx].join("\n")
             } else {
                 content

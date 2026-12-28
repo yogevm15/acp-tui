@@ -37,7 +37,12 @@ type Tui = Terminal<CrosstermBackend<Stdout>>;
 fn enter_tui(keyboard_enhanced: bool) -> Result<()> {
     enable_raw_mode()?;
     let mut out = std::io::stdout();
-    execute!(out, EnterAlternateScreen, EnableBracketedPaste, EnableMouseCapture)?;
+    execute!(
+        out,
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        EnableMouseCapture
+    )?;
     if keyboard_enhanced {
         let _ = execute!(
             out,
@@ -52,7 +57,12 @@ fn leave_tui(keyboard_enhanced: bool) {
     if keyboard_enhanced {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
     }
-    let _ = execute!(out, DisableMouseCapture, DisableBracketedPaste, LeaveAlternateScreen);
+    let _ = execute!(
+        out,
+        DisableMouseCapture,
+        DisableBracketedPaste,
+        LeaveAlternateScreen
+    );
     let _ = disable_raw_mode();
     let _ = execute!(out, crossterm::cursor::Show);
 }
@@ -69,7 +79,10 @@ fn resolve_profile(
             .cloned()
             .with_context(|| {
                 let ids: Vec<&str> = profiles.iter().map(|p| p.id.as_str()).collect();
-                format!("Unknown agent '{id}'. Agents in acp.json: {}", ids.join(", "))
+                format!(
+                    "Unknown agent '{id}'. Agents in acp.json: {}",
+                    ids.join(", ")
+                )
             });
     }
     if let Some(p) = last_agent.and_then(|id| profiles.iter().find(|p| p.id == id)) {
@@ -115,7 +128,10 @@ fn emit_osc52(b64: &str) {
     let _ = out.flush();
 }
 
-async fn run_app(mut terminal: Tui, mut app: App, keyboard_enhanced: bool,
+async fn run_app(
+    mut terminal: Tui,
+    mut app: App,
+    keyboard_enhanced: bool,
     mut acp_rx: mpsc::UnboundedReceiver<acp::client::AcpEvent>,
     mut msg_rx: mpsc::UnboundedReceiver<AppMsg>,
 ) -> Result<App> {
@@ -183,7 +199,9 @@ async fn run_app(mut terminal: Tui, mut app: App, keyboard_enhanced: bool,
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let cwd = match &cli.cwd {
-        Some(p) => std::fs::canonicalize(p).with_context(|| format!("Invalid --cwd {}", p.display()))?,
+        Some(p) => {
+            std::fs::canonicalize(p).with_context(|| format!("Invalid --cwd {}", p.display()))?
+        }
         None => std::env::current_dir()?,
     };
     let (acp_json_path, profiles) = load_agents(cli.acp_json.as_deref())?;
@@ -221,7 +239,12 @@ async fn main() -> Result<()> {
     let add_dirs: Vec<String> = cli
         .add_dirs
         .iter()
-        .map(|d| std::fs::canonicalize(d).unwrap_or_else(|_| d.clone()).to_string_lossy().into_owned())
+        .map(|d| {
+            std::fs::canonicalize(d)
+                .unwrap_or_else(|_| d.clone())
+                .to_string_lossy()
+                .into_owned()
+        })
         .collect();
     let cli_mode = if cli.yolo {
         Some("yolo".to_string())

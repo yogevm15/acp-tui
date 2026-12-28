@@ -167,7 +167,11 @@ fn parse_mcp_server(v: &Value) -> Option<McpServer> {
         args: v
             .get("args")
             .and_then(|a| a.as_array())
-            .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|s| s.as_str().map(String::from))
+                    .collect()
+            })
             .unwrap_or_default(),
         env: env_list(v.get("env")),
     })
@@ -210,11 +214,18 @@ pub fn load_agents(explicit: Option<&Path>) -> Result<(PathBuf, Vec<ResolvedAgen
     let parsed: AcpJson = serde_json::from_str(&raw)
         .with_context(|| format!("Invalid JSON in {}", path.display()))?;
 
-    let global_mcp: Vec<McpServer> = parsed.mcp_servers.iter().filter_map(parse_mcp_server).collect();
+    let global_mcp: Vec<McpServer> = parsed
+        .mcp_servers
+        .iter()
+        .filter_map(parse_mcp_server)
+        .collect();
     let mut agents = Vec::new();
     for (name, value) in &parsed.agent_servers {
         let entry: AgentServerEntry = serde_json::from_value(value.clone()).with_context(|| {
-            format!("Invalid agent_servers entry \"{name}\" in {}", path.display())
+            format!(
+                "Invalid agent_servers entry \"{name}\" in {}",
+                path.display()
+            )
         })?;
         let command = expand_tilde(&entry.command).to_string_lossy().into_owned();
         let mut mcp = global_mcp.clone();

@@ -1,8 +1,6 @@
 use crate::acp::client::{PendingElicitation, PendingPermission, RpcLogEntry};
 use crate::acp::terminal_mgr::TerminalSnapshot;
-use crate::acp::types::{
-    AvailableCommand, Cost, PlanEntry, SessionInfo, ToolCallLocation, Usage,
-};
+use crate::acp::types::{AvailableCommand, Cost, PlanEntry, SessionInfo, ToolCallLocation, Usage};
 use chrono::{DateTime, Local};
 use ratatui::layout::Rect;
 use serde_json::Value;
@@ -283,7 +281,14 @@ impl SessionPickerState {
         let keys: Vec<String> = self
             .sessions
             .iter()
-            .map(|s| format!("{} {} {}", s.title.as_deref().unwrap_or(""), s.cwd, s.session_id))
+            .map(|s| {
+                format!(
+                    "{} {} {}",
+                    s.title.as_deref().unwrap_or(""),
+                    s.cwd,
+                    s.session_id
+                )
+            })
             .collect();
         crate::ui::composer::rank_candidates(&self.query, &keys)
     }
@@ -315,9 +320,13 @@ pub struct PermissionModalState {
 #[derive(Debug, Clone)]
 pub enum ElicitationFieldKind {
     Text,
-    Number { integer: bool },
+    Number {
+        integer: bool,
+    },
     Boolean,
-    SingleSelect { options: Vec<(String, String)> }, // (value, label)
+    SingleSelect {
+        options: Vec<(String, String)>,
+    }, // (value, label)
     MultiSelect {
         options: Vec<(String, String)>,
         checked: Vec<bool>,
@@ -458,7 +467,11 @@ impl SlashCommandDef {
         Self {
             name: cmd.name.trim_start_matches('/').to_string(),
             description: cmd.description.clone(),
-            hint: cmd.input.as_ref().map(|i| i.hint.clone()).filter(|h| !h.is_empty()),
+            hint: cmd
+                .input
+                .as_ref()
+                .map(|i| i.hint.clone())
+                .filter(|h| !h.is_empty()),
             is_builtin_ui: false,
         }
     }

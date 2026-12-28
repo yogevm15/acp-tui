@@ -1,0 +1,649 @@
+//! Application state: the `App` struct, its constructor and small view helpers.
+//!
+//! Behaviour lives in the submodules, each of which adds an `impl App` block for one concern.
+
+mod completion;
+mod events;
+mod export;
+mod input;
+mod interactions;
+mod modal_input;
+mod mouse;
+mod options;
+mod pickers;
+pub mod prompt;
+mod rewind;
+pub mod session;
+mod updates;
+
+pub use session::{SessionAction, SessionOpened, SessionOverrides};
+
+use crate::acp::client::{
+    AcpClientHandle, AcpEvent, PendingElicitation, PendingPermission, RpcLogEntry,
+};
+use crate::acp::fs_handler::normalize_fs_path;
+use crate::acp::terminal_mgr::TerminalSnapshot;
+use crate::acp::types::*;
+use crate::config::{AppStateStore, ResolvedAgentProfile, SavedPrefs};
+use crate::state::*;
+use crate::ui::composer::{
+    Composer, build_prompt_blocks, fuzzy_score, rank_candidates, scan_workspace_files,
+};
+use crate::ui::theme::Theme;
+use base64::Engine;
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use input::is_ctrl;
+use interactions::edit_elicitation_field;
+use pickers::exact_match;
+use ratatui::layout::Rect;
+use ratatui::text::Line;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::UnboundedSender;
+
+const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// TUI-side slash commands: (name, description, argument hint).
+pub const LOCAL_COMMANDS: &[(&str, &str, Option<&str>)] = &[
+    ("new", "Start a new session", None),
+    ("sessions", "Browse and resume earlier sessions", None),
+    ("resume", "Browse and resume earlier sessions", None),
+    ("fork", "Fork the current session", None),
+    ("undo", "Undo the last turn and edit its prompt", None),
+    ("rewind", "Rewind to a previous message to edit it", None),
+    ("agent", "Switch the ACP agent", Some("[agent-id]")),
+    ("model", "Choose the model", Some("[model]")),
+    ("mode", "Choose the session mode", Some("[mode]")),
+    ("thinking", "Choose the thinking / reasoning level", None),
+    ("config", "Show all session config options", None),
+    ("theme", "Change the color theme", Some("[name]")),
+    ("export", "Export the conversation to Markdown", None),
+    ("copy", "Copy the last reply to the clipboard", None),
+    ("clear", "Clear the visible timeline", None),
+    ("logs", "Show the ACP protocol log", None),
+    ("yolo", "Toggle auto-approval of tool permissions", None),
+    ("keys", "Show keyboard shortcuts", None),
+    ("help", "Show keyboard shortcuts", None),
+    ("login", "Authenticate with the agent", None),
+    ("logout", "Sign out of the agent", None),
+    ("quit", "Exit ACP TUI", None),
+    ("exit", "Exit ACP TUI", None),
+];
+
+pub enum AppMsg {
+    Connected {
+        instance: u64,
+        client: AcpClientHandle,
+        init: InitializeResponse,
+    },
+    ConnectFailed {
+        instance: u64,
+        error: String,
+    },
+    SessionOpened(SessionOpened),
+    SessionOpenFailed {
+        action: SessionAction,
+        error: RpcError,
+    },
+    PromptDone {
+        session_id: String,
+        result: Result<PromptResponse, RpcError>,
+    },
+    SteerResult {
+        text: String,
+        attachments: Vec<String>,
+        result: Result<Value, RpcError>,
+    },
+    SessionsListed(Vec<SessionInfo>),
+    SessionDeleted(String),
+    ConfigOptions(Vec<SessionConfigOption>),
+    AuthDone(Result<(), RpcError>),
+    FileIndex(Vec<String>),
+    Info(String),
+    Error(String),
+}
+
+pub type RenderCacheEntry = (u64, u16, u64, bool, Vec<Line<'static>>, bool);
+
+pub struct App {
+    pub theme: Theme,
+    pub acp_json_path: PathBuf,
+    pub store: AppStateStore,
+    pub prefs: SavedPrefs,
+    pub profiles: Vec<ResolvedAgentProfile>,
+    pub profile: ResolvedAgentProfile,
+    pub cwd: PathBuf,
+    pub add_dirs: Vec<String>,
+    pub cli_mode: Option<String>,
+    pub cli_model: Option<String>,
+    pub initial_prompt: Option<String>,
+
+    pub client: Option<AcpClientHandle>,
+    pub init: Option<InitializeResponse>,
+    pub status: ConnectionStatus,
+    pub connect_generation: u64,
+
+    pub session_id: Option<String>,
+    pub session_title: Option<String>,
+    pub opening: bool,
+    pub replaying: bool,
+    pub pending_updates: Vec<SessionNotification>,
+    pub pending_action: Option<SessionAction>,
+    pub modes: Option<SessionModeState>,
+    pub legacy_models: Option<LegacySessionModels>,
+    pub config_options: Vec<SessionConfigOption>,
+    pub agent_commands: Vec<SlashCommandDef>,
+    pub session_has_prompt: bool,
+
+    pub timeline: Vec<TimelineItem>,
+    pub item_revs: Vec<u64>,
+    pub item_expanded: Vec<Option<bool>>,
+    pub render_cache: Vec<Option<RenderCacheEntry>>,
+    pub render_epoch: u64,
+    pub timeline_hit: TimelineHitMap,
+    pub pending_timeline_anchor: Option<TimelineScrollAnchor>,
+    pub tool_index: HashMap<String, usize>,
+    pub terminal_owner: HashMap<String, usize>,
+    pub terminals: HashMap<String, TerminalSnapshot>,
+    pub plan: Vec<PlanEntry>,
+    pub plan_markdown: Option<String>,
+    pub subagents: Vec<SubagentSummary>,
+    /// path -> (change source id -> (added, removed))
+    pub file_changes: BTreeMap<String, HashMap<String, (usize, usize)>>,
+    pub file_undo_log: Vec<FileEditRecord>,
+    pending_tool_snapshots: HashMap<String, Vec<(String, Option<String>)>>,
+    fs_write_counter: u64,
+    pub usage: SessionUsageState,
+
+    pub busy: bool,
+    pub turn_started: Option<Instant>,
+    pub last_turn_duration: Option<Duration>,
+    pub turn_gen: TurnGenTracker,
+    pub last_turn_tps: Option<(f64, bool)>,
+    pub cancel_requested: bool,
+    pub auth_retry_prompt: Option<String>,
+    pub pending_rewind_context: Option<String>,
+    pub pending_session_overrides: Option<SessionOverrides>,
+    pub queued: VecDeque<String>,
+    pub steering_unsupported: bool,
+
+    pub composer: Composer,
+    pub completion: Option<CompletionPopup>,
+    pub file_index: Option<Vec<String>>,
+    pub file_index_loading: bool,
+
+    pub modal: Option<ActiveModal>,
+    pub permission_queue: VecDeque<PendingPermission>,
+    pub elicitation_queue: VecDeque<PendingElicitation>,
+
+    pub rpc_logs: Vec<RpcLogEntry>,
+    pub stderr_tail: VecDeque<String>,
+    pub scroll_from_bottom: usize,
+    pub last_total_lines: usize,
+    pub last_timeline_height: usize,
+    pub last_timeline_lines: Vec<String>,
+    pub last_screen_buf: ScreenTextBuffer,
+    pub selection: Option<SelectionState>,
+    pub selection_dragging: bool,
+    pub toasts: Vec<ToastMessage>,
+    pub show_sidebar: bool,
+    pub show_thoughts: bool,
+    pub expand_tools: bool,
+    pub auto_approve: bool,
+    pub should_quit: bool,
+    pub quit_armed_at: Option<Instant>,
+    pub esc_armed_at: Option<Instant>,
+    pub pending_external: Option<ExternalTerminalCommand>,
+    pub pending_osc52: Option<String>,
+    pub spinner_frame: usize,
+    pub dirty: bool,
+
+    pub acp_tx: UnboundedSender<AcpEvent>,
+    pub msg_tx: UnboundedSender<AppMsg>,
+}
+
+pub struct AppInit {
+    pub acp_json_path: PathBuf,
+    pub store: AppStateStore,
+    pub prefs: SavedPrefs,
+    pub theme: Theme,
+    pub profiles: Vec<ResolvedAgentProfile>,
+    pub profile: ResolvedAgentProfile,
+    pub cwd: PathBuf,
+    pub add_dirs: Vec<String>,
+    pub cli_mode: Option<String>,
+    pub cli_model: Option<String>,
+    pub initial_prompt: Option<String>,
+    pub auto_approve: bool,
+    pub acp_tx: UnboundedSender<AcpEvent>,
+    pub msg_tx: UnboundedSender<AppMsg>,
+}
+
+impl App {
+    pub fn new(init: AppInit) -> Self {
+        let history = init.store.load_history();
+        let show_sidebar = init.prefs.show_sidebar.unwrap_or(true);
+        let show_thoughts = init.prefs.show_thoughts.unwrap_or(false);
+        let expand_tools = init.prefs.expand_tools.unwrap_or(false);
+        let auto_approve = init.auto_approve;
+        Self {
+            theme: init.theme,
+            acp_json_path: init.acp_json_path,
+            store: init.store,
+            prefs: init.prefs,
+            profiles: init.profiles,
+            profile: init.profile,
+            cwd: init.cwd,
+            add_dirs: init.add_dirs,
+            cli_mode: init.cli_mode,
+            cli_model: init.cli_model,
+            initial_prompt: init.initial_prompt,
+            client: None,
+            init: None,
+            status: ConnectionStatus::Connecting,
+            connect_generation: 0,
+            session_id: None,
+            session_title: None,
+            opening: false,
+            replaying: false,
+            pending_updates: Vec::new(),
+            pending_action: None,
+            modes: None,
+            legacy_models: None,
+            config_options: Vec::new(),
+            agent_commands: Vec::new(),
+            session_has_prompt: false,
+            timeline: Vec::new(),
+            item_revs: Vec::new(),
+            item_expanded: Vec::new(),
+            render_cache: Vec::new(),
+            render_epoch: 0,
+            timeline_hit: TimelineHitMap::default(),
+            pending_timeline_anchor: None,
+            tool_index: HashMap::new(),
+            terminal_owner: HashMap::new(),
+            terminals: HashMap::new(),
+            plan: Vec::new(),
+            plan_markdown: None,
+            subagents: Vec::new(),
+            file_changes: BTreeMap::new(),
+            file_undo_log: Vec::new(),
+            pending_tool_snapshots: HashMap::new(),
+            fs_write_counter: 0,
+            usage: SessionUsageState::default(),
+            busy: false,
+            turn_started: None,
+            last_turn_duration: None,
+            turn_gen: TurnGenTracker::default(),
+            last_turn_tps: None,
+            cancel_requested: false,
+            auth_retry_prompt: None,
+            pending_rewind_context: None,
+            pending_session_overrides: None,
+            queued: VecDeque::new(),
+            steering_unsupported: false,
+            composer: Composer::new(history),
+            completion: None,
+            file_index: None,
+            file_index_loading: false,
+            modal: None,
+            permission_queue: VecDeque::new(),
+            elicitation_queue: VecDeque::new(),
+            rpc_logs: Vec::new(),
+            stderr_tail: VecDeque::new(),
+            scroll_from_bottom: 0,
+            last_total_lines: 0,
+            last_timeline_height: 20,
+            last_timeline_lines: Vec::new(),
+            last_screen_buf: ScreenTextBuffer::default(),
+            selection: None,
+            selection_dragging: false,
+            toasts: Vec::new(),
+            show_sidebar,
+            show_thoughts,
+            expand_tools,
+            auto_approve,
+            should_quit: false,
+            quit_armed_at: None,
+            esc_armed_at: None,
+            pending_external: None,
+            pending_osc52: None,
+            spinner_frame: 0,
+            dirty: true,
+            acp_tx: init.acp_tx,
+            msg_tx: init.msg_tx,
+        }
+    }
+
+    pub fn spinner(&self) -> &'static str {
+        SPINNER[self.spinner_frame % SPINNER.len()]
+    }
+
+    pub fn caps(&self) -> AgentCapabilities {
+        self.init
+            .as_ref()
+            .map(|i| i.agent_capabilities.clone())
+            .unwrap_or_default()
+    }
+
+    /// Agent title from `initialize`, without the version.
+    pub fn agent_name(&self) -> String {
+        self.init
+            .as_ref()
+            .and_then(|i| i.agent_info.as_ref())
+            .map(|a| a.display_name().to_string())
+            .unwrap_or_else(|| self.profile.id.clone())
+    }
+
+    pub fn agent_display_name(&self) -> String {
+        self.init
+            .as_ref()
+            .and_then(|i| i.agent_info.as_ref())
+            .map(|a| {
+                if a.version.is_empty() {
+                    a.display_name().to_string()
+                } else {
+                    format!("{} {}", a.display_name(), a.version)
+                }
+            })
+            .unwrap_or_else(|| self.profile.id.clone())
+    }
+
+    pub fn rel_path(&self, p: &str) -> String {
+        let path = std::path::Path::new(p);
+        path.strip_prefix(&self.cwd)
+            .map(|r| r.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| p.to_string())
+    }
+
+    pub fn toast(&mut self, text: impl Into<String>, is_error: bool) {
+        let text: String = text.into();
+        // A new "X → value" toast replaces the previous one for the same X.
+        if let Some((key, _)) = text.split_once(" → ")
+            && let Some(last) = self.toasts.last()
+            && last.text.starts_with(&format!("{key} → "))
+        {
+            self.toasts.pop();
+        }
+        self.toasts.push(ToastMessage {
+            text,
+            is_error,
+            created_at: Instant::now(),
+        });
+        if self.toasts.len() > 4 {
+            self.toasts.remove(0);
+        }
+    }
+
+    pub fn push_item(&mut self, item: TimelineItem) -> usize {
+        self.timeline.push(item);
+        self.item_revs.push(0);
+        self.item_expanded.push(None);
+        self.render_cache.push(None);
+        self.timeline.len() - 1
+    }
+
+    pub fn touch(&mut self, idx: usize) {
+        if let Some(r) = self.item_revs.get_mut(idx) {
+            *r = r.wrapping_add(1);
+        }
+    }
+
+    pub fn is_item_expanded(&self, idx: usize) -> bool {
+        if let Some(Some(explicit)) = self.item_expanded.get(idx) {
+            return *explicit;
+        }
+        match self.timeline.get(idx) {
+            Some(TimelineItem::AssistantThought { .. }) => self.show_thoughts || self.expand_tools,
+            Some(
+                TimelineItem::ToolCall(_)
+                | TimelineItem::Compaction { .. }
+                | TimelineItem::SubagentMessage { .. },
+            ) => self.expand_tools,
+            _ => false,
+        }
+    }
+
+    pub fn toggle_item_expanded(&mut self, idx: usize, old_item_start: Option<usize>) {
+        if idx >= self.timeline.len() {
+            return;
+        }
+        let next = !self.is_item_expanded(idx);
+        if let Some(slot) = self.item_expanded.get_mut(idx) {
+            *slot = Some(next);
+        }
+        self.touch(idx);
+        if let Some(old_item_start) = old_item_start {
+            self.pending_timeline_anchor = Some(TimelineScrollAnchor {
+                item_idx: idx,
+                expanding: next,
+                old_start: self.timeline_hit.visible_start,
+                old_item_start,
+            });
+        }
+        self.dirty = true;
+    }
+
+    fn active_step_index(&self) -> Option<usize> {
+        if !self.busy {
+            return None;
+        }
+        for (idx, item) in self.timeline.iter().enumerate().rev() {
+            match item {
+                TimelineItem::ToolCall(c) if c.is_running() => return Some(idx),
+                TimelineItem::AssistantThought { .. } => return Some(idx),
+                TimelineItem::AssistantMessage { .. } | TimelineItem::UserMessage { .. } => {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    pub fn info(&mut self, text: impl Into<String>) {
+        self.push_item(TimelineItem::SystemInfo {
+            text: text.into(),
+            is_error: false,
+        });
+    }
+
+    pub fn error(&mut self, text: impl Into<String>) {
+        self.push_item(TimelineItem::SystemInfo {
+            text: text.into(),
+            is_error: true,
+        });
+    }
+
+    fn clear_timeline(&mut self) {
+        self.timeline.clear();
+        self.item_revs.clear();
+        self.item_expanded.clear();
+        self.render_cache.clear();
+        self.timeline_hit.spans.clear();
+        self.last_timeline_lines.clear();
+        self.clear_selection();
+        self.pending_timeline_anchor = None;
+        self.tool_index.clear();
+        self.terminal_owner.clear();
+        self.scroll_from_bottom = 0;
+    }
+
+    fn reset_session_state(&mut self, clear_timeline: bool) {
+        if clear_timeline {
+            self.clear_timeline();
+            self.terminals.clear();
+            self.file_changes.clear();
+            self.file_undo_log.clear();
+        }
+        self.pending_tool_snapshots.clear();
+        self.pending_rewind_context = None;
+        self.pending_session_overrides = None;
+        self.session_id = None;
+        self.session_title = None;
+        self.modes = None;
+        self.legacy_models = None;
+        self.config_options.clear();
+        self.plan.clear();
+        self.plan_markdown = None;
+        self.subagents.clear();
+        self.usage = SessionUsageState::default();
+        self.busy = false;
+        self.turn_started = None;
+        self.last_turn_duration = None;
+        self.turn_gen = TurnGenTracker::default();
+        self.last_turn_tps = None;
+        self.pending_updates.clear();
+        self.session_has_prompt = false;
+        self.cancel_all_interactions();
+    }
+
+    pub fn toggle_auto_approve(&mut self) {
+        self.auto_approve = !self.auto_approve;
+        self.toast(
+            if self.auto_approve {
+                "Auto-approve ON — tool permissions are granted automatically"
+            } else {
+                "Auto-approve OFF"
+            },
+            false,
+        );
+    }
+
+    fn set_theme(&mut self, name: &str) {
+        self.theme = Theme::by_name(name);
+        self.prefs.theme = Some(self.theme.id.to_string());
+        self.store.save_prefs(&self.prefs);
+        self.render_epoch += 1;
+        self.toast(format!("Theme → {}", self.theme.name), false);
+    }
+
+    fn toggle_sidebar(&mut self) {
+        self.show_sidebar = !self.show_sidebar;
+        if matches!(self.selection, Some(SelectionState::Screen { .. })) {
+            self.clear_selection();
+        }
+        self.prefs.show_sidebar = Some(self.show_sidebar);
+        self.store.save_prefs(&self.prefs);
+    }
+
+    fn toggle_thoughts(&mut self) {
+        self.show_thoughts = !self.show_thoughts;
+        for (item, exp) in self.timeline.iter().zip(self.item_expanded.iter_mut()) {
+            if matches!(item, TimelineItem::AssistantThought { .. }) {
+                *exp = None;
+            }
+        }
+        self.prefs.show_thoughts = Some(self.show_thoughts);
+        self.store.save_prefs(&self.prefs);
+        self.render_epoch = self.render_epoch.wrapping_add(1);
+    }
+
+    fn toggle_expand(&mut self) {
+        self.expand_tools = !self.expand_tools;
+        for (item, exp) in self.timeline.iter().zip(self.item_expanded.iter_mut()) {
+            if matches!(
+                item,
+                TimelineItem::ToolCall(_)
+                    | TimelineItem::Compaction { .. }
+                    | TimelineItem::SubagentMessage { .. }
+            ) {
+                *exp = None;
+            }
+        }
+        self.prefs.expand_tools = Some(self.expand_tools);
+        self.store.save_prefs(&self.prefs);
+        self.render_epoch = self.render_epoch.wrapping_add(1);
+        self.toast(
+            if self.expand_tools {
+                "Tool details expanded"
+            } else {
+                "Tool details collapsed"
+            },
+            false,
+        );
+    }
+
+    pub fn modified_files(&self) -> Vec<ModifiedFileSummary> {
+        self.file_changes
+            .iter()
+            .map(|(path, changes)| {
+                let (added, removed) = changes
+                    .values()
+                    .fold((0, 0), |acc, (a, r)| (acc.0 + a, acc.1 + r));
+                ModifiedFileSummary {
+                    path: self.rel_path(path),
+                    added,
+                    removed,
+                }
+            })
+            .collect()
+    }
+
+    pub fn tick(&mut self) {
+        self.spinner_frame = self.spinner_frame.wrapping_add(1);
+        let before = self.toasts.len();
+        self.toasts
+            .retain(|t| t.created_at.elapsed() < Duration::from_millis(3500));
+        if before != self.toasts.len() {
+            self.dirty = true;
+        }
+        if self.busy || self.opening || self.status == ConnectionStatus::Connecting {
+            self.dirty = true;
+        }
+        if self
+            .quit_armed_at
+            .is_some_and(|t| t.elapsed() > Duration::from_millis(1500))
+        {
+            self.quit_armed_at = None;
+            self.dirty = true;
+        }
+    }
+
+    pub fn scroll_up(&mut self, n: usize) {
+        let max = self
+            .last_total_lines
+            .saturating_sub(self.last_timeline_height);
+        self.scroll_from_bottom = (self.scroll_from_bottom + n).min(max);
+    }
+
+    pub fn scroll_down(&mut self, n: usize) {
+        self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(n);
+    }
+}
+
+fn count_diff(old: Option<&str>, new: &str) -> (usize, usize) {
+    let diff = similar::TextDiff::from_lines(old.unwrap_or(""), new);
+    let mut added = 0;
+    let mut removed = 0;
+    for change in diff.iter_all_changes() {
+        match change.tag() {
+            similar::ChangeTag::Insert => added += 1,
+            similar::ChangeTag::Delete => removed += 1,
+            similar::ChangeTag::Equal => {}
+        }
+    }
+    (added, removed)
+}
+
+pub fn short_id(id: &str) -> String {
+    let clean: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    clean.chars().take(8).collect()
+}
+
+fn title_from_prompt(text: &str) -> String {
+    let first = text
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    let mut t: String = first.chars().take(60).collect();
+    if first.chars().count() > 60 {
+        t.push('…');
+    }
+    t
+}

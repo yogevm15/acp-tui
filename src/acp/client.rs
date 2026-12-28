@@ -280,9 +280,10 @@ impl AcpClientHandle {
                 let waiter = inner.pending.lock().await.remove(&id);
                 if let Some(tx) = waiter {
                     if let Some(err_val) = msg.get("error").cloned() {
-                        let err = serde_json::from_value::<RpcError>(err_val).unwrap_or_else(|_| {
-                            RpcError::internal_error("Malformed JSON-RPC error response")
-                        });
+                        let err =
+                            serde_json::from_value::<RpcError>(err_val).unwrap_or_else(|_| {
+                                RpcError::internal_error("Malformed JSON-RPC error response")
+                            });
                         let _ = tx.send(Err(err));
                     } else {
                         let result = msg.get("result").cloned().unwrap_or(Value::Null);
@@ -343,7 +344,10 @@ impl AcpClientHandle {
                     .cloned()
                     .and_then(|v| serde_json::from_value::<RequestId>(v).ok())
                     .unwrap_or(RequestId::Null);
-                let params = msg.get("params").cloned().unwrap_or(Value::Object(Default::default()));
+                let params = msg
+                    .get("params")
+                    .cloned()
+                    .unwrap_or(Value::Object(Default::default()));
 
                 let _ = inner.event_tx.send(AcpEvent::RpcLog(RpcLogEntry {
                     timestamp: now_hms(),
@@ -369,30 +373,34 @@ impl AcpClientHandle {
     ) -> Result<Value, RpcError> {
         match method {
             "fs/read_text_file" => {
-                let req: ReadTextFileRequest = serde_json::from_value(params)
-                    .map_err(|e| RpcError::invalid_params(format!("Invalid fs/read_text_file: {e}")))?;
+                let req: ReadTextFileRequest = serde_json::from_value(params).map_err(|e| {
+                    RpcError::invalid_params(format!("Invalid fs/read_text_file: {e}"))
+                })?;
                 let resp = handle_read_text_file(req, &inner.spec.cwd).await?;
                 serde_json::to_value(resp).map_err(|e| RpcError::internal_error(e.to_string()))
             }
 
             "fs/write_text_file" => {
-                let req: WriteTextFileRequest = serde_json::from_value(params)
-                    .map_err(|e| RpcError::invalid_params(format!("Invalid fs/write_text_file: {e}")))?;
+                let req: WriteTextFileRequest = serde_json::from_value(params).map_err(|e| {
+                    RpcError::invalid_params(format!("Invalid fs/write_text_file: {e}"))
+                })?;
                 let (resp, record) = handle_write_text_file(req, &inner.spec.cwd).await?;
                 let _ = inner.event_tx.send(AcpEvent::FileWritten(record));
                 serde_json::to_value(resp).map_err(|e| RpcError::internal_error(e.to_string()))
             }
 
             "terminal/create" => {
-                let req: CreateTerminalRequest = serde_json::from_value(params)
-                    .map_err(|e| RpcError::invalid_params(format!("Invalid terminal/create: {e}")))?;
+                let req: CreateTerminalRequest = serde_json::from_value(params).map_err(|e| {
+                    RpcError::invalid_params(format!("Invalid terminal/create: {e}"))
+                })?;
                 let resp = inner.terminal_mgr.create(req).await?;
                 serde_json::to_value(resp).map_err(|e| RpcError::internal_error(e.to_string()))
             }
 
             "terminal/output" => {
-                let req: TerminalIdRequest = serde_json::from_value(params)
-                    .map_err(|e| RpcError::invalid_params(format!("Invalid terminal/output: {e}")))?;
+                let req: TerminalIdRequest = serde_json::from_value(params).map_err(|e| {
+                    RpcError::invalid_params(format!("Invalid terminal/output: {e}"))
+                })?;
                 let resp = inner.terminal_mgr.output(req).await?;
                 serde_json::to_value(resp).map_err(|e| RpcError::internal_error(e.to_string()))
             }
@@ -412,20 +420,24 @@ impl AcpClientHandle {
             }
 
             "terminal/release" => {
-                let req: TerminalIdRequest = serde_json::from_value(params)
-                    .map_err(|e| RpcError::invalid_params(format!("Invalid terminal/release: {e}")))?;
+                let req: TerminalIdRequest = serde_json::from_value(params).map_err(|e| {
+                    RpcError::invalid_params(format!("Invalid terminal/release: {e}"))
+                })?;
                 inner.terminal_mgr.release(req).await
             }
 
             "session/request_permission" => {
-                let req: RequestPermissionRequest = serde_json::from_value(params).map_err(|e| {
-                    RpcError::invalid_params(format!("Invalid session/request_permission: {e}"))
-                })?;
+                let req: RequestPermissionRequest =
+                    serde_json::from_value(params).map_err(|e| {
+                        RpcError::invalid_params(format!("Invalid session/request_permission: {e}"))
+                    })?;
                 let (tx, rx) = oneshot::channel();
-                let _ = inner.event_tx.send(AcpEvent::PermissionRequest(PendingPermission {
-                    request: req,
-                    responder: tx,
-                }));
+                let _ = inner
+                    .event_tx
+                    .send(AcpEvent::PermissionRequest(PendingPermission {
+                        request: req,
+                        responder: tx,
+                    }));
                 let resp = rx.await.unwrap_or(RequestPermissionResponse {
                     outcome: RequestPermissionOutcome::Cancelled,
                 });
@@ -433,14 +445,17 @@ impl AcpClientHandle {
             }
 
             "elicitation/create" => {
-                let req: CreateElicitationRequest = serde_json::from_value(params).map_err(|e| {
-                    RpcError::invalid_params(format!("Invalid elicitation/create: {e}"))
-                })?;
+                let req: CreateElicitationRequest =
+                    serde_json::from_value(params).map_err(|e| {
+                        RpcError::invalid_params(format!("Invalid elicitation/create: {e}"))
+                    })?;
                 let (tx, rx) = oneshot::channel();
-                let _ = inner.event_tx.send(AcpEvent::ElicitationRequest(PendingElicitation {
-                    request: req,
-                    responder: tx,
-                }));
+                let _ = inner
+                    .event_tx
+                    .send(AcpEvent::ElicitationRequest(PendingElicitation {
+                        request: req,
+                        responder: tx,
+                    }));
                 let resp = rx.await.unwrap_or(CreateElicitationResponse {
                     action: "cancel".to_string(),
                     content: None,
@@ -482,10 +497,12 @@ impl AcpClientHandle {
                     }),
                 };
                 let (tx, rx) = oneshot::channel();
-                let _ = inner.event_tx.send(AcpEvent::ElicitationRequest(PendingElicitation {
-                    request: req,
-                    responder: tx,
-                }));
+                let _ = inner
+                    .event_tx
+                    .send(AcpEvent::ElicitationRequest(PendingElicitation {
+                        request: req,
+                        responder: tx,
+                    }));
                 let resp = rx.await.unwrap_or(CreateElicitationResponse {
                     action: "cancel".to_string(),
                     content: None,
@@ -534,15 +551,18 @@ impl AcpClientHandle {
         method: &str,
         params: &P,
     ) -> Result<R, RpcError> {
-        let val = self.request_raw(method, serde_json::to_value(params).unwrap_or(Value::Null)).await?;
+        let val = self
+            .request_raw(method, serde_json::to_value(params).unwrap_or(Value::Null))
+            .await?;
         // Handle `null` or `{}` gracefully for void/empty response types
         let normalized = if val.is_null() {
             serde_json::json!({})
         } else {
             val
         };
-        serde_json::from_value::<R>(normalized)
-            .map_err(|e| RpcError::internal_error(format!("Failed to decode {method} response: {e}")))
+        serde_json::from_value::<R>(normalized).map_err(|e| {
+            RpcError::internal_error(format!("Failed to decode {method} response: {e}"))
+        })
     }
 
     pub async fn request_raw(&self, method: &str, params: Value) -> Result<Value, RpcError> {
@@ -569,8 +589,11 @@ impl AcpClientHandle {
             return Err(RpcError::internal_error("ACP agent connection is closed"));
         }
 
-        rx.await
-            .unwrap_or_else(|_| Err(RpcError::internal_error("ACP agent request channel dropped")))
+        rx.await.unwrap_or_else(|_| {
+            Err(RpcError::internal_error(
+                "ACP agent request channel dropped",
+            ))
+        })
     }
 
     pub fn notify<P: Serialize>(&self, method: &str, params: &P) -> Result<(), RpcError> {
@@ -597,7 +620,10 @@ impl AcpClientHandle {
     // High-level ACP Agent Operations
     // ========================================================================
 
-    pub async fn initialize(&self, default_options_meta: Option<Value>) -> Result<InitializeResponse, RpcError> {
+    pub async fn initialize(
+        &self,
+        default_options_meta: Option<Value>,
+    ) -> Result<InitializeResponse, RpcError> {
         let req = InitializeRequest {
             protocol_version: PROTOCOL_VERSION,
             client_capabilities: Some(ClientCapabilities::full_tui()),
@@ -612,11 +638,8 @@ impl AcpClientHandle {
     }
 
     pub async fn authenticate(&self, method_id: &str) -> Result<Value, RpcError> {
-        self.request_raw(
-            "authenticate",
-            serde_json::json!({ "methodId": method_id }),
-        )
-        .await
+        self.request_raw("authenticate", serde_json::json!({ "methodId": method_id }))
+            .await
     }
 
     pub async fn logout(&self) -> Result<Value, RpcError> {
@@ -729,7 +752,11 @@ impl AcpClientHandle {
         .await
     }
 
-    pub async fn set_model_legacy(&self, session_id: &str, model_id: &str) -> Result<Value, RpcError> {
+    pub async fn set_model_legacy(
+        &self,
+        session_id: &str,
+        model_id: &str,
+    ) -> Result<Value, RpcError> {
         self.request_raw(
             "session/set_model",
             serde_json::json!({
@@ -751,7 +778,9 @@ impl AcpClientHandle {
             "configId": config_id,
             "value": value,
         });
-        let raw = self.request_raw("session/set_config_option", params).await?;
+        let raw = self
+            .request_raw("session/set_config_option", params)
+            .await?;
         Ok(serde_json::from_value(raw).unwrap_or_default())
     }
 
@@ -767,7 +796,9 @@ impl AcpClientHandle {
             "type": "boolean",
             "value": value,
         });
-        let raw = self.request_raw("session/set_config_option", params).await?;
+        let raw = self
+            .request_raw("session/set_config_option", params)
+            .await?;
         Ok(serde_json::from_value(raw).unwrap_or_default())
     }
 

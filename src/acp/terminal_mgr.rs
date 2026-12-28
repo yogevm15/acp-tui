@@ -64,10 +64,7 @@ pub fn truncate_utf8_prefix(s: &mut String, limit: usize) -> bool {
 }
 
 impl TerminalManager {
-    pub fn new(
-        default_cwd: PathBuf,
-        snapshot_tx: mpsc::UnboundedSender<TerminalSnapshot>,
-    ) -> Self {
+    pub fn new(default_cwd: PathBuf, snapshot_tx: mpsc::UnboundedSender<TerminalSnapshot>) -> Self {
         Self {
             terminals: Arc::new(Mutex::new(HashMap::new())),
             default_cwd,
@@ -275,7 +272,9 @@ impl TerminalManager {
             .await
             .get(&req.terminal_id)
             .cloned()
-            .ok_or_else(|| RpcError::invalid_params(format!("Unknown terminal: {}", req.terminal_id)))?;
+            .ok_or_else(|| {
+                RpcError::invalid_params(format!("Unknown terminal: {}", req.terminal_id))
+            })?;
 
         let st = managed.state.lock().await;
         Ok(TerminalOutputResponse {
@@ -295,7 +294,9 @@ impl TerminalManager {
             .await
             .get(&req.terminal_id)
             .cloned()
-            .ok_or_else(|| RpcError::invalid_params(format!("Unknown terminal: {}", req.terminal_id)))?;
+            .ok_or_else(|| {
+                RpcError::invalid_params(format!("Unknown terminal: {}", req.terminal_id))
+            })?;
 
         loop {
             let notified = managed.exit_notify.notified();
@@ -316,7 +317,9 @@ impl TerminalManager {
             .await
             .get(&req.terminal_id)
             .cloned()
-            .ok_or_else(|| RpcError::invalid_params(format!("Unknown terminal: {}", req.terminal_id)))?;
+            .ok_or_else(|| {
+                RpcError::invalid_params(format!("Unknown terminal: {}", req.terminal_id))
+            })?;
 
         if let Some(kill_tx) = managed.kill_tx.lock().await.take() {
             let _ = kill_tx.send(());

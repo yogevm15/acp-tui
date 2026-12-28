@@ -11,7 +11,8 @@ pub struct FileWriteRecord {
     pub new_text: String,
 }
 
-fn normalize_fs_path(raw: &str, default_cwd: &Path) -> PathBuf {
+/// Resolves an agent-supplied path (plain or `file://`) against `default_cwd`.
+pub fn normalize_fs_path(raw: &str, default_cwd: &Path) -> PathBuf {
     let stripped = raw.strip_prefix("file://").unwrap_or(raw);
     let p = Path::new(stripped);
     if p.is_absolute() {

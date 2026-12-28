@@ -106,7 +106,10 @@ impl RpcError {
     pub fn is_auth_required(&self) -> bool {
         self.code == ERR_AUTH_REQUIRED
             || self.message.to_lowercase().contains("auth_required")
-            || self.message.to_lowercase().contains("authentication required")
+            || self
+                .message
+                .to_lowercase()
+                .contains("authentication required")
     }
 }
 
@@ -314,10 +317,7 @@ impl AgentCapabilities {
     }
 
     pub fn supports_logout(&self) -> bool {
-        self.auth
-            .as_ref()
-            .and_then(|a| a.logout.as_ref())
-            .is_some()
+        self.auth.as_ref().and_then(|a| a.logout.as_ref()).is_some()
     }
 }
 
@@ -878,14 +878,23 @@ pub enum SessionUpdate {
     Plan(PlanEvent),
     PlanUpdate(PlanUpdateEvent),
     PlanRemoved,
-    AvailableCommandsUpdate { available_commands: Vec<AvailableCommand> },
-    CurrentModeUpdate { current_mode_id: String },
-    ConfigOptionUpdate { config_options: Vec<SessionConfigOption> },
+    AvailableCommandsUpdate {
+        available_commands: Vec<AvailableCommand>,
+    },
+    CurrentModeUpdate {
+        current_mode_id: String,
+    },
+    ConfigOptionUpdate {
+        config_options: Vec<SessionConfigOption>,
+    },
     SessionInfoUpdate(SessionInfoUpdateEvent),
     UsageUpdate(UsageUpdateEvent),
     Notice(NoticeEvent),
     CompactionUpdate(CompactionUpdateEvent),
-    CompactionSummaryChunk { compaction_id: String, content: ContentBlock },
+    CompactionSummaryChunk {
+        compaction_id: String,
+        content: ContentBlock,
+    },
     SubagentUpdate(SubagentUpdateEvent),
     SessionMessage(SessionMessageEvent),
     SessionMessageChunk(SessionMessageChunkEvent),
@@ -922,9 +931,7 @@ impl SessionUpdate {
             "plan_update" => serde_json::from_value::<PlanUpdateEvent>(v.clone())
                 .map(SessionUpdate::PlanUpdate)
                 .unwrap_or(SessionUpdate::Unknown),
-            "plan_removed" => {
-                SessionUpdate::PlanRemoved
-            }
+            "plan_removed" => SessionUpdate::PlanRemoved,
             "available_commands_update" => {
                 let available_commands = v
                     .get("availableCommands")
@@ -983,9 +990,11 @@ impl SessionUpdate {
             "session_message" => serde_json::from_value::<SessionMessageEvent>(v.clone())
                 .map(SessionUpdate::SessionMessage)
                 .unwrap_or(SessionUpdate::Unknown),
-            "session_message_chunk" => serde_json::from_value::<SessionMessageChunkEvent>(v.clone())
-                .map(SessionUpdate::SessionMessageChunk)
-                .unwrap_or(SessionUpdate::Unknown),
+            "session_message_chunk" => {
+                serde_json::from_value::<SessionMessageChunkEvent>(v.clone())
+                    .map(SessionUpdate::SessionMessageChunk)
+                    .unwrap_or(SessionUpdate::Unknown)
+            }
             _ => SessionUpdate::Unknown,
         }
     }

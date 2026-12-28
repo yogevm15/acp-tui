@@ -41,7 +41,10 @@ fn parses_grouped_config_options_and_booleans() {
     }))
     .unwrap();
     assert_eq!(opt.display_value(), "Bee");
-    assert_eq!(opt.options.flatten()[0].group_name.as_deref(), Some("Group"));
+    assert_eq!(
+        opt.options.flatten()[0].group_name.as_deref(),
+        Some("Group")
+    );
     let b: SessionConfigOption = serde_json::from_value(serde_json::json!({
         "id": "fast", "name": "Fast", "type": "boolean", "currentValue": true
     }))
@@ -66,7 +69,10 @@ fn composer_editing_and_completion_queries() {
     assert_eq!(c.text(), "/model ");
     c.clear();
     c.insert_str("see @src/ma");
-    assert_eq!(c.active_at_mention().map(|(_, q)| q).as_deref(), Some("src/ma"));
+    assert_eq!(
+        c.active_at_mention().map(|(_, q)| q).as_deref(),
+        Some("src/ma")
+    );
     c.complete_at_mention("src/main.rs");
     assert_eq!(c.text(), "see @src/main.rs ");
     c.clear();
@@ -97,7 +103,9 @@ fn prompt_blocks_embed_mentioned_files() {
     let p = build_prompt_blocks("look @a.txt:2-3 and @missing.rs", dir.path(), &caps);
     assert_eq!(p.blocks.len(), 2);
     match &p.blocks[1] {
-        ContentBlock::Resource { resource } => assert_eq!(resource.text.as_deref(), Some("two\nthree")),
+        ContentBlock::Resource { resource } => {
+            assert_eq!(resource.text.as_deref(), Some("two\nthree"))
+        }
         other => panic!("unexpected {other:?}"),
     }
     let p2 = build_prompt_blocks("look @a.txt", dir.path(), &PromptCapabilities::default());
@@ -107,7 +115,11 @@ fn prompt_blocks_embed_mentioned_files() {
 #[test]
 fn markdown_and_diff_render() {
     let t = Theme::opencode_dark();
-    let lines = render_markdown("# Title\n\n- item **bold**\n\n```rust\nfn x() {}\n```\n", 60, &t);
+    let lines = render_markdown(
+        "# Title\n\n- item **bold**\n\n```rust\nfn x() {}\n```\n",
+        60,
+        &t,
+    );
     let text: String = lines.iter().map(|l| l.to_string() + "\n").collect();
     assert!(text.contains("Title"));
     assert!(text.contains("• item bold"));
@@ -152,15 +164,27 @@ fn loads_jetbrains_acp_json() {
 #[test]
 fn ranking_prefers_prefix_and_drops_loose_matches() {
     let names = ["mode", "model", "migrate-to-skills", "theme"];
-    let ranked: Vec<&str> = rank_candidates("mo", &names).iter().map(|&i| names[i]).collect();
+    let ranked: Vec<&str> = rank_candidates("mo", &names)
+        .iter()
+        .map(|&i| names[i])
+        .collect();
     assert_eq!(ranked, vec!["mode", "model"]);
     let models = ["GPT-5 Codex", "Claude Sonnet 4.5", "Composer 2"];
-    let ranked: Vec<&str> = rank_candidates("son", &models).iter().map(|&i| models[i]).collect();
+    let ranked: Vec<&str> = rank_candidates("son", &models)
+        .iter()
+        .map(|&i| models[i])
+        .collect();
     assert_eq!(ranked, vec!["Claude Sonnet 4.5"]);
     let separated = ["Claude · Sonnet", "GPT—Codex"];
-    let ranked: Vec<&str> = rank_candidates("son", &separated).iter().map(|&i| separated[i]).collect();
+    let ranked: Vec<&str> = rank_candidates("son", &separated)
+        .iter()
+        .map(|&i| separated[i])
+        .collect();
     assert_eq!(ranked, vec!["Claude · Sonnet"]);
-    let ranked: Vec<&str> = rank_candidates("cod", &separated).iter().map(|&i| separated[i]).collect();
+    let ranked: Vec<&str> = rank_candidates("cod", &separated)
+        .iter()
+        .map(|&i| separated[i])
+        .collect();
     assert_eq!(ranked, vec!["GPT—Codex"]);
 }
 
@@ -174,7 +198,9 @@ fn ctrl(c: char) -> KeyEvent {
 
 /// Draws the current state at many terminal sizes, including degenerate ones.
 fn draw_at_all_sizes(app: &mut App) {
-    const WIDTHS: &[u16] = &[0, 1, 2, 3, 4, 5, 8, 10, 13, 17, 20, 23, 30, 40, 60, 80, 99, 100, 101, 120, 233];
+    const WIDTHS: &[u16] = &[
+        0, 1, 2, 3, 4, 5, 8, 10, 13, 17, 20, 23, 30, 40, 60, 80, 99, 100, 101, 120, 233,
+    ];
     const HEIGHTS: &[u16] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 20, 40];
     for &w in WIDTHS {
         for &h in HEIGHTS {
@@ -188,9 +214,17 @@ fn draw_at_all_sizes(app: &mut App) {
 fn draw_every_view_at_all_sizes(app: &mut App) {
     draw_at_all_sizes(app);
     for _ in 0..5 {
-        app.toast("a toast message that is quite long so it needs to be truncated", false);
+        app.toast(
+            "a toast message that is quite long so it needs to be truncated",
+            false,
+        );
     }
-    app.queued.extend(["queued one".to_string(), "queued two".into(), "queued three".into(), "queued four".into()]);
+    app.queued.extend([
+        "queued one".to_string(),
+        "queued two".into(),
+        "queued three".into(),
+        "queued four".into(),
+    ]);
     app.composer.set_text("line one\nline two\nline three\nline four\nline five\nline six\nline seven\nline eight\nline nine\nline ten\nline eleven");
     app.scroll_from_bottom = 3;
     draw_at_all_sizes(app);
@@ -205,7 +239,15 @@ fn draw_every_view_at_all_sizes(app: &mut App) {
     app.completion = None;
     app.composer.clear();
 
-    let openers = [key(KeyCode::F(1)), key(KeyCode::F(12)), ctrl('p'), ctrl('s'), ctrl('l'), ctrl('g'), ctrl('r')];
+    let openers = [
+        key(KeyCode::F(1)),
+        key(KeyCode::F(12)),
+        ctrl('p'),
+        ctrl('s'),
+        ctrl('l'),
+        ctrl('g'),
+        ctrl('r'),
+    ];
     for open in openers {
         app.modal = None;
         app.handle_key(open);
@@ -233,7 +275,10 @@ async fn end_to_end_with_mock_agent() {
     let profile = ResolvedAgentProfile {
         id: "mock".into(),
         command: "python3".into(),
-        args: vec![script.to_string_lossy().into_owned(), format!("{}/", cwd.display())],
+        args: vec![
+            script.to_string_lossy().into_owned(),
+            format!("{}/", cwd.display()),
+        ],
         env: HashMap::new(),
         available: true,
         default_options_json: None,
@@ -278,11 +323,22 @@ async fn end_to_end_with_mock_agent() {
         }
     }
 
-    pump(&mut app, &mut acp_rx, &mut msg_rx, |a| a.session_id.is_some() && !a.agent_commands.is_empty()).await;
+    pump(&mut app, &mut acp_rx, &mut msg_rx, |a| {
+        a.session_id.is_some() && !a.agent_commands.is_empty()
+    })
+    .await;
     assert_eq!(app.agent_display_name(), "Mock Agent 1.0");
-    assert_eq!(app.current_mode_id().as_deref(), Some("plan"), "--mode applied via session/set_mode");
+    assert_eq!(
+        app.current_mode_id().as_deref(),
+        Some("plan"),
+        "--mode applied via session/set_mode"
+    );
     assert_eq!(app.current_model_label().as_deref(), Some("Model One"));
-    assert!(app.all_slash_defs().iter().any(|c| c.name == "review" && !c.is_builtin_ui));
+    assert!(
+        app.all_slash_defs()
+            .iter()
+            .any(|c| c.name == "review" && !c.is_builtin_ui)
+    );
 
     // Terminals that remap ctrl+arrows to readline `\eb` / `\ef` and Home/End to ctrl+a / ctrl+e.
     let alt = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
@@ -316,7 +372,10 @@ async fn end_to_end_with_mock_agent() {
     app.handle_key(key(KeyCode::Enter));
     assert!(app.busy);
 
-    pump(&mut app, &mut acp_rx, &mut msg_rx, |a| matches!(a.modal, Some(ActiveModal::Permission(_)))).await;
+    pump(&mut app, &mut acp_rx, &mut msg_rx, |a| {
+        matches!(a.modal, Some(ActiveModal::Permission(_)))
+    })
+    .await;
     draw_at_all_sizes(&mut app);
     app.handle_key(key(KeyCode::Enter));
 
@@ -325,7 +384,10 @@ async fn end_to_end_with_mock_agent() {
         TimelineItem::AssistantMessage { text, .. } => Some(text.clone()),
         _ => None,
     });
-    assert_eq!(reply.as_deref(), Some("Echo: hi there | [package] | from-terminal"));
+    assert_eq!(
+        reply.as_deref(),
+        Some("Echo: hi there | [package] | from-terminal")
+    );
     let statuses: Vec<String> = app
         .timeline
         .iter()
@@ -342,7 +404,9 @@ async fn end_to_end_with_mock_agent() {
     // Render a frame to make sure layout code handles the populated state.
     let backend = ratatui::backend::TestBackend::new(120, 40);
     let mut terminal = ratatui::Terminal::new(backend).unwrap();
-    terminal.draw(|f| crate::ui::render::draw(f, &mut app)).unwrap();
+    terminal
+        .draw(|f| crate::ui::render::draw(f, &mut app))
+        .unwrap();
     let screen: String = terminal
         .backend()
         .buffer()
@@ -473,10 +537,7 @@ fn mouse_click_expands_steps_and_live_thinking() {
     assert!(!joined.contains("Hidden finished detail beta"));
 
     // Click the READ tool step: expands its file contents.
-    let read_row = rows
-        .iter()
-        .position(|r| r.contains("src/cli.rs"))
-        .unwrap() as u16;
+    let read_row = rows.iter().position(|r| r.contains("src/cli.rs")).unwrap() as u16;
     left_click(&mut app, 6, read_row);
     let rows = render_rows(&mut app);
     let joined = rows.join("\n");
@@ -484,10 +545,7 @@ fn mouse_click_expands_steps_and_live_thinking() {
     assert!(joined.contains("read-secret-line-two"));
 
     // Click the READ tool step again: collapses back to summary.
-    let read_row = rows
-        .iter()
-        .position(|r| r.contains("src/cli.rs"))
-        .unwrap() as u16;
+    let read_row = rows.iter().position(|r| r.contains("src/cli.rs")).unwrap() as u16;
     left_click(&mut app, 6, read_row);
     let rows = render_rows(&mut app);
     assert!(!rows.join("\n").contains("read-secret-line-one"));
@@ -583,7 +641,9 @@ fn help_modal_expands_and_wraps_without_clipping() {
     let wide = render_screen(&mut app, 140, 50);
     assert!(wide.contains("Send the message (steer or queue while the agent works)"));
     assert!(wide.contains("Delete word back · word forward · to line start · to line end"));
-    assert!(wide.contains("Slash commands (agent + TUI); /model, /mode, /thinking, /agent, /theme complete values"));
+    assert!(wide.contains(
+        "Slash commands (agent + TUI); /model, /mode, /thinking, /agent, /theme complete values"
+    ));
     assert!(wide.contains("Interrupt the running turn (esc esc clears the input)"));
     assert!(wide.contains("Clear input · interrupt · press twice to quit"));
     assert!(wide.contains("Quit (empty input)"));
@@ -671,9 +731,7 @@ fn drag_select_highlights_and_copies_without_collapsing_tools() {
         terminal.backend().buffer().clone()
     };
     let row_text = |buf: &ratatui::buffer::Buffer, y: u16| -> String {
-        (0..buf.area.width)
-            .map(|x| buf[(x, y)].symbol())
-            .collect()
+        (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
     };
     let find_col = |buf: &ratatui::buffer::Buffer, y: u16, needle: &str| -> u16 {
         let chars: Vec<char> = needle.chars().collect();
@@ -725,10 +783,24 @@ fn drag_select_highlights_and_copies_without_collapsing_tools() {
     });
     assert!(app.selection.is_some());
     let after_up_buf = draw_buf(&mut app);
-    assert_eq!(after_up_buf[(alpha_col, alpha_row)].bg, app.theme.selection_bg);
-    assert_eq!(after_up_buf[(beta_end_col, beta_row)].bg, app.theme.selection_bg);
-    let b64 = app.pending_osc52.take().expect("selection copied via OSC 52");
-    let copied = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(b64).unwrap()).unwrap();
+    assert_eq!(
+        after_up_buf[(alpha_col, alpha_row)].bg,
+        app.theme.selection_bg
+    );
+    assert_eq!(
+        after_up_buf[(beta_end_col, beta_row)].bg,
+        app.theme.selection_bg
+    );
+    let b64 = app
+        .pending_osc52
+        .take()
+        .expect("selection copied via OSC 52");
+    let copied = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(copied, "Alpha line one\n\n  Beta");
     assert!(app.toasts.iter().any(|t| t.text.contains("Copied")));
 
@@ -737,8 +809,16 @@ fn drag_select_highlights_and_copies_without_collapsing_tools() {
     app.handle_key(ctrl('c'));
     assert!(app.selection.is_none());
     assert_eq!(app.composer.text(), "keep draft");
-    let b64 = app.pending_osc52.take().expect("ctrl+c copied active selection");
-    let copied = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(b64).unwrap()).unwrap();
+    let b64 = app
+        .pending_osc52
+        .take()
+        .expect("ctrl+c copied active selection");
+    let copied = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(copied, "Alpha line one\n\n  Beta");
     app.composer.clear();
 
@@ -769,7 +849,12 @@ fn drag_select_highlights_and_copies_without_collapsing_tools() {
     });
 
     let b64 = app.pending_osc52.take().expect("tool text copied");
-    let copied = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(b64).unwrap()).unwrap();
+    let copied = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(copied, "first_tool_line");
 
     let buf3 = draw_buf(&mut app);
@@ -793,9 +878,7 @@ fn drag_select_works_in_sidebar_and_modals() {
         terminal.backend().buffer().clone()
     };
     let row_text = |buf: &ratatui::buffer::Buffer, y: u16| -> String {
-        (0..buf.area.width)
-            .map(|x| buf[(x, y)].symbol())
-            .collect()
+        (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
     };
     let find_col = |buf: &ratatui::buffer::Buffer, y: u16, needle: &str| -> u16 {
         let chars: Vec<char> = needle.chars().collect();
@@ -835,7 +918,12 @@ fn drag_select_works_in_sidebar_and_modals() {
         modifiers: KeyModifiers::NONE,
     });
     let b64 = app.pending_osc52.take().expect("sidebar text copied");
-    let copied = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(b64).unwrap()).unwrap();
+    let copied = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(copied, "SESSION");
 
     // Select inside the Help modal.
@@ -865,7 +953,12 @@ fn drag_select_works_in_sidebar_and_modals() {
         modifiers: KeyModifiers::NONE,
     });
     let b64 = app.pending_osc52.take().expect("modal text copied");
-    let copied = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(b64).unwrap()).unwrap();
+    let copied = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(copied, "Composer");
 }
 
@@ -883,14 +976,22 @@ fn paste_collapses_on_first_paste_and_expands_on_second_paste() {
     let snippet = "line one\nline two\nline three".to_string();
     app.handle_paste("please check ".to_string());
     app.handle_paste(snippet.clone());
-    assert_eq!(app.composer.display_text(), "please check [Pasted ~3 lines]");
-    assert_eq!(app.composer.text(), "please check line one\nline two\nline three");
+    assert_eq!(
+        app.composer.display_text(),
+        "please check [Pasted ~3 lines]"
+    );
+    assert_eq!(
+        app.composer.text(),
+        "please check line one\nline two\nline three"
+    );
     assert_eq!(app.composer.lines.len(), 1);
 
     // Rendering the composer displays the pill, not the expanded multiline content.
     let backend = ratatui::backend::TestBackend::new(100, 20);
     let mut terminal = ratatui::Terminal::new(backend).unwrap();
-    terminal.draw(|f| crate::ui::render::draw(f, &mut app)).unwrap();
+    terminal
+        .draw(|f| crate::ui::render::draw(f, &mut app))
+        .unwrap();
     let buf = terminal.backend().buffer();
     let screen: String = buf.content().iter().map(|c| c.symbol()).collect();
     assert!(screen.contains("[Pasted ~3 lines]"));
@@ -898,13 +999,22 @@ fn paste_collapses_on_first_paste_and_expands_on_second_paste() {
 
     // Second paste of the same snippet expands the pill in place!
     app.handle_paste(snippet.clone());
-    assert_eq!(app.composer.display_text(), "please check line one\nline two\nline three");
-    assert_eq!(app.composer.text(), "please check line one\nline two\nline three");
+    assert_eq!(
+        app.composer.display_text(),
+        "please check line one\nline two\nline three"
+    );
+    assert_eq!(
+        app.composer.text(),
+        "please check line one\nline two\nline three"
+    );
     assert_eq!(app.composer.lines.len(), 3);
 
     // Ctrl+Z undoes the expansion back to the collapsed pill.
     app.handle_key(ctrl('z'));
-    assert_eq!(app.composer.display_text(), "please check [Pasted ~3 lines]");
+    assert_eq!(
+        app.composer.display_text(),
+        "please check [Pasted ~3 lines]"
+    );
 
     // Pasting a different multiline snippet inserts a second collapsed pill without expanding the first.
     let other = "other a\nother b".to_string();
@@ -920,7 +1030,10 @@ fn paste_collapses_on_first_paste_and_expands_on_second_paste() {
 
     // Backspace deletes a collapsed pill atomically in one keypress.
     app.handle_key(key(KeyCode::Backspace));
-    assert_eq!(app.composer.display_text(), "please check [Pasted ~3 lines]");
+    assert_eq!(
+        app.composer.display_text(),
+        "please check [Pasted ~3 lines]"
+    );
 
     // Long single-line paste (>150 chars) also collapses on first paste and expands on second.
     app.composer.take_text();
@@ -934,7 +1047,7 @@ fn paste_collapses_on_first_paste_and_expands_on_second_paste() {
 
 #[test]
 fn generation_only_tps_excludes_ttft_and_tool_waits_and_renders_per_task() {
-    use crate::app::compute_turn_tps;
+    use crate::app::prompt::compute_turn_tps;
     use crate::state::TurnGenTracker;
 
     // Simulate a turn with:
@@ -961,12 +1074,19 @@ fn generation_only_tps_excludes_ttft_and_tool_waits_and_renders_per_task() {
         output_tokens: 90,
         ..Default::default()
     };
-    let (tps, estimated) = compute_turn_tps(gen_dur, tracker.chunk_count, tracker.streamed_chars, Some(&usage)).unwrap();
+    let (tps, estimated) = compute_turn_tps(
+        gen_dur,
+        tracker.chunk_count,
+        tracker.streamed_chars,
+        Some(&usage),
+    )
+    .unwrap();
     assert!(!estimated);
     assert!((tps - 60.0).abs() < 0.01);
 
     // Without output_tokens in Usage, TPS falls back to ~char/4 estimate.
-    let (est_tps, estimated) = compute_turn_tps(gen_dur, tracker.chunk_count, tracker.streamed_chars, None).unwrap();
+    let (est_tps, estimated) =
+        compute_turn_tps(gen_dur, tracker.chunk_count, tracker.streamed_chars, None).unwrap();
     assert!(estimated);
     // 300 chars / 4 = 75 tokens over 1.5s = 50.0 tok/s
     assert!((est_tps - 50.0).abs() < 0.01);
@@ -996,10 +1116,16 @@ fn generation_only_tps_excludes_ttft_and_tool_waits_and_renders_per_task() {
 
     let backend = ratatui::backend::TestBackend::new(120, 30);
     let mut terminal = ratatui::Terminal::new(backend).unwrap();
-    terminal.draw(|f| crate::ui::render::draw(f, &mut app)).unwrap();
+    terminal
+        .draw(|f| crate::ui::render::draw(f, &mut app))
+        .unwrap();
     let buf = terminal.backend().buffer();
     let screen: String = (0..buf.area.height)
-        .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
         .collect::<Vec<_>>()
         .join("\n");
     assert!(screen.contains("✓ Done in 6s · 60.0 tok/s (90 out in 1.5s)"));
@@ -1149,10 +1275,16 @@ fn undo_and_rewind_restore_files_truncate_timeline_and_edit_prompt() {
     // Modal renders both user turns and file counts.
     let backend = ratatui::backend::TestBackend::new(100, 28);
     let mut terminal = ratatui::Terminal::new(backend).unwrap();
-    terminal.draw(|f| crate::ui::render::draw(f, &mut app)).unwrap();
+    terminal
+        .draw(|f| crate::ui::render::draw(f, &mut app))
+        .unwrap();
     let buf = terminal.backend().buffer();
     let screen: String = (0..buf.area.height)
-        .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
         .collect::<Vec<_>>()
         .join("\n");
     assert!(screen.contains("Rewind to message"));
@@ -1195,7 +1327,10 @@ async fn rewind_preserves_mode_and_model_and_prefs_persist_across_restarts() {
     let profile = ResolvedAgentProfile {
         id: "mock".into(),
         command: "python3".into(),
-        args: vec![script.to_string_lossy().into_owned(), format!("{}/", cwd.display())],
+        args: vec![
+            script.to_string_lossy().into_owned(),
+            format!("{}/", cwd.display()),
+        ],
         env: HashMap::new(),
         available: true,
         default_options_json: None,
@@ -1240,7 +1375,10 @@ async fn rewind_preserves_mode_and_model_and_prefs_persist_across_restarts() {
         msg_tx,
     });
     app1.connect(Some(SessionAction::New));
-    pump(&mut app1, &mut acp_rx, &mut msg_rx, |a| a.session_id.is_some()).await;
+    pump(&mut app1, &mut acp_rx, &mut msg_rx, |a| {
+        a.session_id.is_some()
+    })
+    .await;
     assert_eq!(app1.current_mode_id().as_deref(), Some("code"));
     assert_eq!(app1.current_model_id().as_deref(), Some("m1"));
 
@@ -1268,9 +1406,20 @@ async fn rewind_preserves_mode_and_model_and_prefs_persist_across_restarts() {
     app1.handle_key(key(KeyCode::Enter));
     assert!(matches!(app1.modal, Some(ActiveModal::Rewind(_))));
     app1.handle_key(key(KeyCode::Enter));
-    pump(&mut app1, &mut acp_rx, &mut msg_rx, |a| !a.opening && a.session_id.is_some()).await;
-    assert_eq!(app1.current_mode_id().as_deref(), Some("plan"), "/rewind must preserve mode");
-    assert_eq!(app1.current_model_id().as_deref(), Some("m2"), "/rewind must preserve model");
+    pump(&mut app1, &mut acp_rx, &mut msg_rx, |a| {
+        !a.opening && a.session_id.is_some()
+    })
+    .await;
+    assert_eq!(
+        app1.current_mode_id().as_deref(),
+        Some("plan"),
+        "/rewind must preserve mode"
+    );
+    assert_eq!(
+        app1.current_model_id().as_deref(),
+        Some("m2"),
+        "/rewind must preserve model"
+    );
 
     // Also simulate RewindFork returning `modes: None, models: None` — must not clear mode/model.
     app1.pending_session_overrides = Some(crate::app::SessionOverrides {
@@ -1278,15 +1427,17 @@ async fn rewind_preserves_mode_and_model_and_prefs_persist_across_restarts() {
         model: Some("m2".into()),
         ..Default::default()
     });
-    app1.handle_msg(crate::app::AppMsg::SessionOpened(crate::app::SessionOpened {
-        kind: crate::app::OpenedKind::Rewound,
-        session_id: "s-fork".into(),
-        cwd: cwd.to_string_lossy().into_owned(),
-        modes: None,
-        models: None,
-        config_options: Vec::new(),
-        fallback_context: None,
-    }));
+    app1.handle_msg(crate::app::AppMsg::SessionOpened(
+        crate::app::SessionOpened {
+            kind: crate::app::session::OpenedKind::Rewound,
+            session_id: "s-fork".into(),
+            cwd: cwd.to_string_lossy().into_owned(),
+            modes: None,
+            models: None,
+            config_options: Vec::new(),
+            fallback_context: None,
+        },
+    ));
     assert_eq!(app1.current_mode_id().as_deref(), Some("plan"));
     assert_eq!(app1.current_model_id().as_deref(), Some("m2"));
 
@@ -1297,8 +1448,14 @@ async fn rewind_preserves_mode_and_model_and_prefs_persist_across_restarts() {
     // 2. Restart CLI with no `--mode`/`--model`: loads saved prefs and keeps "plan" and "m2".
     let store2 = AppStateStore::new();
     let prefs2 = store2.load_prefs();
-    assert_eq!(prefs2.last_mode_by_agent.get("mock").map(String::as_str), Some("plan"));
-    assert_eq!(prefs2.last_model_by_agent.get("mock").map(String::as_str), Some("m2"));
+    assert_eq!(
+        prefs2.last_mode_by_agent.get("mock").map(String::as_str),
+        Some("plan")
+    );
+    assert_eq!(
+        prefs2.last_model_by_agent.get("mock").map(String::as_str),
+        Some("m2")
+    );
 
     let (acp_tx2, mut acp_rx2) = tokio::sync::mpsc::unbounded_channel();
     let (msg_tx2, mut msg_rx2) = tokio::sync::mpsc::unbounded_channel();
@@ -1319,9 +1476,20 @@ async fn rewind_preserves_mode_and_model_and_prefs_persist_across_restarts() {
         msg_tx: msg_tx2,
     });
     app2.connect(Some(SessionAction::New));
-    pump(&mut app2, &mut acp_rx2, &mut msg_rx2, |a| a.session_id.is_some()).await;
-    assert_eq!(app2.current_mode_id().as_deref(), Some("plan"), "restarted CLI keeps last mode");
-    assert_eq!(app2.current_model_id().as_deref(), Some("m2"), "restarted CLI keeps last model");
+    pump(&mut app2, &mut acp_rx2, &mut msg_rx2, |a| {
+        a.session_id.is_some()
+    })
+    .await;
+    assert_eq!(
+        app2.current_mode_id().as_deref(),
+        Some("plan"),
+        "restarted CLI keeps last mode"
+    );
+    assert_eq!(
+        app2.current_model_id().as_deref(),
+        Some("m2"),
+        "restarted CLI keeps last model"
+    );
 
     if let Some(c) = app2.client.clone() {
         c.shutdown().await;
@@ -1349,7 +1517,10 @@ async fn rewind_preserves_mode_and_model_and_prefs_persist_across_restarts() {
         msg_tx: msg_tx3,
     });
     app3.connect(Some(SessionAction::New));
-    pump(&mut app3, &mut acp_rx3, &mut msg_rx3, |a| a.session_id.is_some()).await;
+    pump(&mut app3, &mut acp_rx3, &mut msg_rx3, |a| {
+        a.session_id.is_some()
+    })
+    .await;
     assert_eq!(app3.current_mode_id().as_deref(), Some("code"));
     assert_eq!(app3.current_model_id().as_deref(), Some("m2"));
 

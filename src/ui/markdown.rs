@@ -202,10 +202,7 @@ pub fn highlight_code_block(
             format!("╭─ {lang_label} "),
             Style::default().fg(theme.text_dim),
         ),
-        Span::styled(
-            "─".repeat(rule_len),
-            Style::default().fg(theme.border),
-        ),
+        Span::styled("─".repeat(rule_len), Style::default().fg(theme.border)),
     ]));
 
     let cleaned = strip_ansi(code);
@@ -359,12 +356,8 @@ pub fn render_markdown(markdown: &str, max_width: usize, theme: &Theme) -> Vec<L
                 Event::Text(t) => code_buf.push_str(&t),
                 Event::End(TagEnd::CodeBlock) => {
                     in_code_block = false;
-                    let rendered = highlight_code_block(
-                        &code_buf,
-                        code_lang.as_deref(),
-                        max_width,
-                        theme,
-                    );
+                    let rendered =
+                        highlight_code_block(&code_buf, code_lang.as_deref(), max_width, theme);
                     lines.extend(rendered);
                     code_buf.clear();
                     code_lang = None;
@@ -675,7 +668,10 @@ pub fn render_markdown(markdown: &str, max_width: usize, theme: &Theme) -> Vec<L
     }
 
     // Trim trailing blank line
-    while lines.last().is_some_and(|l| l.spans.is_empty() || l.width() == 0) {
+    while lines
+        .last()
+        .is_some_and(|l| l.spans.is_empty() || l.width() == 0)
+    {
         lines.pop();
     }
 
@@ -722,7 +718,10 @@ fn render_markdown_table(
             } else {
                 Style::default().fg(theme.text)
             };
-            spans.push(Span::styled(format!("{truncated}{}", " ".repeat(pad)), style));
+            spans.push(Span::styled(
+                format!("{truncated}{}", " ".repeat(pad)),
+                style,
+            ));
             spans.push(Span::styled(" │ ", Style::default().fg(theme.border)));
         }
         out.push(Line::from(spans));
@@ -802,7 +801,10 @@ pub fn render_unified_diff(
                     .map(|i| format!("{:>4}", i + 1))
                     .unwrap_or_else(|| "    ".to_string());
 
-                let raw_val = change.value().trim_end_matches(&['\r', '\n'][..]).replace('\t', "    ");
+                let raw_val = change
+                    .value()
+                    .trim_end_matches(&['\r', '\n'][..])
+                    .replace('\t', "    ");
                 let clipped: String = if UnicodeWidthStr::width(raw_val.as_str()) > content_w {
                     let mut s = String::new();
                     let mut w = 0;
