@@ -1,11 +1,13 @@
 //! What the agent did to files, so that undoing a turn can take it back.
 //!
 //! For every file and turn the log keeps the content before the first edit and the content the
-//! agent left behind. A file is only restored while it still holds what the agent left.
+//! agent left behind. A file is only restored while it still holds what the agent left, and only
+//! if nobody else changed it between two edits of the agent.
 
 use crate::acp::fs_handler::FileContent;
 use crate::state::ToolDiffItem;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::Permissions;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -16,6 +18,17 @@ struct FileEdit {
     before: FileContent,
     after: FileContent,
     lines: LineCounts,
+}
+
+impl FileEdit {
+    /// Whether the file changed between this edit and one from `before` to `after`. The other one
+    /// may also be this edit, or include it, because agents can report an edit in several ways.
+    fn is_not_followed_by(&self, before: &FileContent, after: &FileContent) -> bool {
+        *before != FileContent::Unknown
+            && *before != self.after
+            && *before != self.before
+            && *after != self.after
+    }
 }
 
 /// Contents from before a tool call that is still running.
@@ -33,6 +46,8 @@ pub struct UndoLog {
     edits: BTreeMap<(u64, PathBuf), FileEdit>,
     /// By tool call id.
     watched: HashMap<String, WatchedTool>,
+    /// Of the watched files, for restoring deleted ones.
+    permissions: HashMap<PathBuf, Permissions>,
 }
 
 pub struct Reverted {
@@ -61,6 +76,9 @@ impl UndoLog {
         for path in paths {
             if self.watched[tool].files.contains_key(&path) {
                 continue;
+            }
+            if let Ok(meta) = std::fs::metadata(&path) {
+                self.permissions.insert(path.clone(), meta.permissions());
             }
             // Another running tool call may have changed the file already.
             let before = self
@@ -146,17 +164,25 @@ impl UndoLog {
         reported: LineCounts,
     ) {
         let key = (self.turn, path.to_path_buf());
-        let (before, earlier) = match self.edits.remove(&key) {
-            Some(edit) => (edit.before, edit.lines),
-            None => (before, (0, 0)),
+        let compare = |before: &FileContent| Some(count_lines(&before.text()?, &after.text()?));
+        let (before, lines) = match self.edits.remove(&key) {
+            // Restoring the content before the first edit would drop somebody else's change.
+            Some(edit) if edit.is_not_followed_by(&before, &after) => {
+                let lines = compare(&before).unwrap_or(reported);
+                (FileContent::Unknown, add(edit.lines, lines))
+            }
+            Some(edit) => {
+                let lines = compare(&edit.before).unwrap_or_else(|| add(edit.lines, reported));
+                (edit.before, lines)
+            }
+            None => {
+                let lines = compare(&before).unwrap_or(reported);
+                (before, lines)
+            }
         };
         if before == after && before != FileContent::Unknown {
             return;
         }
-        let lines = match (before.text(), after.text()) {
-            (Some(before), Some(after)) => count_lines(&before, &after),
-            _ => add(earlier, reported),
-        };
         let edit = FileEdit {
             before,
             after,
@@ -209,7 +235,9 @@ impl UndoLog {
                     created.push((path, disk));
                     continue;
                 }
-                Some(FileContent::Bytes(bytes)) => write_back(&path, bytes).is_ok(),
+                Some(FileContent::Bytes(bytes)) => {
+                    write_back(&path, bytes, self.permissions.get(&path)).is_ok()
+                }
                 Some(FileContent::Unknown) | None => false,
             };
             if done {
@@ -248,11 +276,21 @@ fn original_content<'a>(disk: &'a FileContent, edits: &'a [FileEdit]) -> Option<
     (*content != FileContent::Unknown).then_some(content)
 }
 
-fn write_back(path: &Path, content: &[u8]) -> std::io::Result<()> {
+/// `permissions` are for a file that has to be created again.
+fn write_back(
+    path: &Path,
+    content: &[u8],
+    permissions: Option<&Permissions>,
+) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, content)
+    let deleted = !path.exists();
+    std::fs::write(path, content)?;
+    match permissions {
+        Some(permissions) if deleted => std::fs::set_permissions(path, permissions.clone()),
+        _ => Ok(()),
+    }
 }
 
 /// Files that the diffs claim to change.
@@ -355,6 +393,51 @@ mod tests {
         let reverted = log.revert_since(0);
         assert_eq!((reverted.restored, reverted.kept.len()), (0, 1));
         assert!(file.exists());
+    }
+
+    #[test]
+    fn edits_of_the_user_between_two_edits_of_a_turn_are_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f");
+        let mut log = UndoLog::default();
+        edit(&mut log, &file, bytes("v0\n"), "v1\n");
+        edit(&mut log, &file, bytes("v1\nmine\n"), "v2\nmine\n");
+        assert_eq!(log.changed_files()[file.as_path()], (2, 2));
+        assert_eq!(log.revert_since(0).kept, std::slice::from_ref(&file));
+        assert_eq!(std::fs::read(&file).unwrap(), b"v2\nmine\n");
+    }
+
+    #[test]
+    fn an_edit_that_is_seen_twice_stays_one_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f");
+        std::fs::write(&file, "v1").unwrap();
+        let mut log = UndoLog::default();
+        edit(&mut log, &file, bytes("v0"), "v1");
+        // Both edits belong to a tool call that reports them together as well.
+        log.watch("t", false, [file.clone()]);
+        edit(&mut log, &file, bytes("v1"), "v2");
+        edit(&mut log, &file, bytes("v2"), "v3");
+        log.finish_tool("t", true, &[]);
+        assert_eq!(log.revert_since(0).restored, 1);
+        assert_eq!(std::fs::read(&file).unwrap(), b"v0");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_restored_file_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f");
+        std::fs::write(&file, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut log = UndoLog::default();
+        log.watch("t", false, [file.clone()]);
+        std::fs::remove_file(&file).unwrap();
+        log.finish_tool("t", true, &[]);
+        assert_eq!(log.revert_since(0).restored, 1);
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]

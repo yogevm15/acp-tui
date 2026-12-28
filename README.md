@@ -18,7 +18,7 @@ A terminal UI client for the [Agent Client Protocol (ACP)](https://agentclientpr
 
 ## Installation
 
-Requires a Rust toolchain supporting Rust 2024 edition (Rust 1.85+).
+Requires Rust 1.89 or later.
 
 ```sh
 cargo install --path .
@@ -152,7 +152,7 @@ Type `/` in the composer to browse both built-in TUI commands and agent-advertis
 
 ### Undo and Rewind
 
-`/undo` and `/rewind` remove turns from the conversation and also restore the files that the agent edited in them. A file that changed again after the agent's edit is left alone, and the TUI tells you how many files it could not restore. Only edits that the agent reports can be restored, not changes made by shell commands. The agent continues in a new or forked session that knows only the remaining turns.
+`/undo` and `/rewind` remove turns from the conversation and also restore the files that the agent edited in them. A file that changed again after the agent's edit is left alone, and the TUI names the files it could not restore. Only edits that the agent reports can be restored, not changes made by shell commands. The agent continues in a new or forked session that knows only the remaining turns.
 
 ### File Mentions
 
