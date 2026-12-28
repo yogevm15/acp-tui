@@ -322,6 +322,15 @@ impl AgentCapabilities {
         self.session_capabilities.fork.is_some()
     }
 
+    /// Whether `session/fork` can leave out everything after a given message. Agents without this
+    /// extension ignore the message id and copy the whole conversation.
+    pub fn supports_fork_at_message(&self) -> bool {
+        self.session_capabilities
+            .fork
+            .as_ref()
+            .is_some_and(|fork| fork.pointer("/_meta/jetbrains/air/fork").is_some())
+    }
+
     pub fn supports_delete_session(&self) -> bool {
         self.session_capabilities.delete.is_some()
     }

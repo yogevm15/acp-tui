@@ -20,6 +20,7 @@ impl App {
             }
         }
         self.cancel_all_interactions();
+        self.undo_log.next_turn();
     }
 
     /// Sends the next queued message if the session is ready for it.
@@ -88,7 +89,11 @@ impl App {
                     self.status = ConnectionStatus::AuthRequired;
                     self.auth_retry_prompt =
                         self.timeline.iter().rev().find_map(|item| match item {
-                            TimelineItem::UserMessage { text, .. } => Some(text.clone()),
+                            TimelineItem::UserMessage {
+                                text,
+                                steered: false,
+                                ..
+                            } => Some(text.clone()),
                             _ => None,
                         });
                     self.error(

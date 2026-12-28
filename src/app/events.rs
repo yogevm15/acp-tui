@@ -1,6 +1,7 @@
 //! Dispatch of messages from background tasks and events from the ACP connection.
 
 use super::*;
+use crate::acp::fs_handler::FileContent;
 
 impl App {
     pub fn handle_msg(&mut self, msg: AppMsg) {
@@ -171,23 +172,8 @@ impl App {
                 }
             }
             AcpEvent::FileWritten(rec) => {
-                self.fs_write_counter += 1;
-                let stats = count_diff(rec.old_text.as_deref(), &rec.new_text);
-                let key = format!("fs:{}", self.fs_write_counter);
-                self.file_changes
-                    .entry(rec.path.clone())
-                    .or_default()
-                    .insert(key.clone(), stats);
-                if !self.replaying
-                    && let Some(turn_user_idx) = self.current_turn_user_idx()
-                {
-                    self.file_undo_log.push(FileEditRecord {
-                        turn_user_idx,
-                        path: rec.path,
-                        restore: FileRestoreContent::Exact(rec.old_text),
-                        fs_stats: Some((key, stats)),
-                    });
-                }
+                let after = FileContent::Bytes(rec.new_text.into_bytes());
+                self.undo_log.record(&rec.path, rec.before, after, (0, 0));
             }
             AcpEvent::ExtNotification { method, params } => {
                 if method.ends_with("update_todos")

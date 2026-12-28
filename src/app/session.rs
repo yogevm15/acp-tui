@@ -561,6 +561,8 @@ impl App {
             }
             OpenedKind::Resumed => {
                 self.session_has_prompt = true;
+                // A reconnect keeps the timeline.
+                self.timeline_complete &= self.timeline.iter().any(starts_turn);
                 self.info("Session resumed. The agent does not replay the earlier messages.");
             }
             OpenedKind::Forked => {

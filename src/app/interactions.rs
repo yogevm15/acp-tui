@@ -27,9 +27,7 @@ impl App {
             );
         }
         if self.is_interrupted(Some(&p.request.session_id)) {
-            let _ = p.responder.send(RequestPermissionResponse {
-                outcome: RequestPermissionOutcome::Cancelled,
-            });
+            self.answer_permission(p, RequestPermissionOutcome::Cancelled);
             return;
         }
 
@@ -40,9 +38,7 @@ impl App {
                 Some(option.option_id.clone())
             });
             if let Some(option_id) = pick {
-                let _ = p.responder.send(RequestPermissionResponse {
-                    outcome: RequestPermissionOutcome::Selected { option_id },
-                });
+                self.answer_permission(p, RequestPermissionOutcome::Selected { option_id });
                 return;
             }
         }
@@ -51,6 +47,11 @@ impl App {
         }
         self.permission_queue.push_back(p);
         self.show_next_interaction();
+    }
+
+    fn answer_permission(&mut self, p: PendingPermission, outcome: RequestPermissionOutcome) {
+        self.undo_log.refresh(&p.request.tool_call.tool_call_id);
+        let _ = p.responder.send(RequestPermissionResponse { outcome });
     }
 
     pub(super) fn on_elicitation_request(&mut self, e: PendingElicitation) {
@@ -106,9 +107,7 @@ impl App {
         let modal = self.modal.take();
         match modal {
             Some(ActiveModal::Permission(state)) => {
-                let _ = state.pending.responder.send(RequestPermissionResponse {
-                    outcome: RequestPermissionOutcome::Cancelled,
-                });
+                self.answer_permission(state.pending, RequestPermissionOutcome::Cancelled);
             }
             Some(ActiveModal::Elicitation(state)) => {
                 let _ = state.pending.responder.send(CreateElicitationResponse {
@@ -118,10 +117,8 @@ impl App {
             }
             other => self.modal = other,
         }
-        for p in self.permission_queue.drain(..) {
-            let _ = p.responder.send(RequestPermissionResponse {
-                outcome: RequestPermissionOutcome::Cancelled,
-            });
+        for p in std::mem::take(&mut self.permission_queue) {
+            self.answer_permission(p, RequestPermissionOutcome::Cancelled);
         }
         for e in self.elicitation_queue.drain(..) {
             let _ = e.responder.send(CreateElicitationResponse {
@@ -146,10 +143,7 @@ impl App {
                 Some(option_id) => RequestPermissionOutcome::Selected { option_id },
                 None => RequestPermissionOutcome::Cancelled,
             };
-            let _ = state
-                .pending
-                .responder
-                .send(RequestPermissionResponse { outcome });
+            self.answer_permission(state.pending, outcome);
             if chosen_kind.as_deref() == Some("reject_once")
                 || chosen_kind.as_deref() == Some("reject_always")
             {

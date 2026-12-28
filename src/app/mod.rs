@@ -14,6 +14,7 @@ mod pickers;
 pub mod prompt;
 mod rewind;
 pub mod session;
+mod undo_log;
 mod updates;
 
 use options::SettingChange;
@@ -41,10 +42,11 @@ use pickers::exact_match;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
+use undo_log::UndoLog;
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -161,6 +163,10 @@ pub struct App {
     pub session_has_prompt: bool,
 
     pub timeline: Vec<TimelineItem>,
+    /// Whether the timeline shows everything the agent remembers. Undo depends on it.
+    timeline_complete: bool,
+    /// Turn of the undo log in which each item was added.
+    item_turns: Vec<u64>,
     pub item_revs: Vec<u64>,
     pub item_expanded: Vec<Option<bool>>,
     pub render_cache: Vec<Option<RenderCacheEntry>>,
@@ -173,11 +179,7 @@ pub struct App {
     pub plan: Vec<PlanEntry>,
     pub plan_markdown: Option<String>,
     pub subagents: Vec<SubagentSummary>,
-    /// path -> (change source id -> (added, removed))
-    pub file_changes: BTreeMap<String, HashMap<String, (usize, usize)>>,
-    pub file_undo_log: Vec<FileEditRecord>,
-    pending_tool_snapshots: HashMap<String, Vec<(String, Option<String>)>>,
-    fs_write_counter: u64,
+    undo_log: UndoLog,
     pub usage: SessionUsageState,
 
     pub busy: bool,
@@ -285,6 +287,8 @@ impl App {
             agent_commands: Vec::new(),
             session_has_prompt: false,
             timeline: Vec::new(),
+            timeline_complete: true,
+            item_turns: Vec::new(),
             item_revs: Vec::new(),
             item_expanded: Vec::new(),
             render_cache: Vec::new(),
@@ -297,10 +301,7 @@ impl App {
             plan: Vec::new(),
             plan_markdown: None,
             subagents: Vec::new(),
-            file_changes: BTreeMap::new(),
-            file_undo_log: Vec::new(),
-            pending_tool_snapshots: HashMap::new(),
-            fs_write_counter: 0,
+            undo_log: UndoLog::default(),
             usage: SessionUsageState::default(),
             busy: false,
             turn_started: None,
@@ -408,6 +409,10 @@ impl App {
     }
 
     pub fn push_item(&mut self, item: TimelineItem) -> usize {
+        if starts_turn(&item) {
+            self.undo_log.next_turn();
+        }
+        self.item_turns.push(self.undo_log.turn());
         self.timeline.push(item);
         self.item_revs.push(0);
         self.item_expanded.push(None);
@@ -488,7 +493,11 @@ impl App {
     }
 
     fn clear_timeline(&mut self) {
+        if self.session_has_prompt {
+            self.timeline_complete = false;
+        }
         self.timeline.clear();
+        self.item_turns.clear();
         self.item_revs.clear();
         self.item_expanded.clear();
         self.render_cache.clear();
@@ -504,12 +513,11 @@ impl App {
     fn reset_session_state(&mut self, clear_timeline: bool) {
         if clear_timeline {
             self.clear_timeline();
+            self.timeline_complete = true;
             self.terminals.clear();
-            self.file_changes.clear();
-            self.file_undo_log.clear();
+            self.undo_log = UndoLog::default();
         }
         self.end_turn("cancelled");
-        self.pending_tool_snapshots.clear();
         self.pending_rewind_context = None;
         self.sent_rewind_context = None;
         self.auth_retry_prompt = None;
@@ -599,17 +607,13 @@ impl App {
     }
 
     pub fn modified_files(&self) -> Vec<ModifiedFileSummary> {
-        self.file_changes
-            .iter()
-            .map(|(path, changes)| {
-                let (added, removed) = changes
-                    .values()
-                    .fold((0, 0), |acc, (a, r)| (acc.0 + a, acc.1 + r));
-                ModifiedFileSummary {
-                    path: self.rel_path(path),
-                    added,
-                    removed,
-                }
+        self.undo_log
+            .changed_files()
+            .into_iter()
+            .map(|(path, (added, removed))| ModifiedFileSummary {
+                path: self.rel_path(&path.to_string_lossy()),
+                added,
+                removed,
             })
             .collect()
     }
@@ -646,18 +650,9 @@ impl App {
     }
 }
 
-fn count_diff(old: Option<&str>, new: &str) -> (usize, usize) {
-    let diff = similar::TextDiff::from_lines(old.unwrap_or(""), new);
-    let mut added = 0;
-    let mut removed = 0;
-    for change in diff.iter_all_changes() {
-        match change.tag() {
-            similar::ChangeTag::Insert => added += 1,
-            similar::ChangeTag::Delete => removed += 1,
-            similar::ChangeTag::Equal => {}
-        }
-    }
-    (added, removed)
+/// Whether an item is a message that began a turn, as opposed to one sent into a running turn.
+fn starts_turn(item: &TimelineItem) -> bool {
+    matches!(item, TimelineItem::UserMessage { steered: false, .. })
 }
 
 pub fn short_id(id: &str) -> String {

@@ -191,7 +191,7 @@ async fn continue_replays_the_latest_session_before_the_initial_prompt() {
         outline[80..],
         ["user:burst 1", "agent:w0 "].map(String::from)
     );
-    assert!(h.app.file_undo_log.is_empty());
+    assert!(h.app.modified_files().is_empty());
     h.shutdown().await;
 }
 

@@ -377,26 +377,6 @@ impl RewindModalState {
     }
 }
 
-#[derive(Debug, Clone)]
-pub enum FileRestoreContent {
-    /// Exact full-file content before the edit (`None` = file did not exist before).
-    Exact(Option<String>),
-    /// Fallback when a tool only emitted a diff hunk after execution.
-    ReverseDiff {
-        old_text: Option<String>,
-        new_text: String,
-    },
-}
-
-#[derive(Debug, Clone)]
-pub struct FileEditRecord {
-    pub turn_user_idx: usize,
-    pub path: String,
-    pub restore: FileRestoreContent,
-    /// When produced by `fs/write_text_file`, tracks sidebar `file_changes` stats.
-    pub fs_stats: Option<(String, (usize, usize))>,
-}
-
 #[derive(Debug)]
 pub enum ActiveModal {
     CommandPalette {

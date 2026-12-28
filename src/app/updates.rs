@@ -54,7 +54,12 @@ impl App {
                     && let TimelineItem::UserMessage { id, text: t, .. } = &mut self.timeline[idx]
                     && c.message_id.as_deref().map_or(replaying, |m| m == id)
                 {
+                    let named_session =
+                        self.session_title.as_deref() == Some(&title_from_prompt(t));
                     t.push_str(&text);
+                    if named_session {
+                        self.session_title = Some(title_from_prompt(t));
+                    }
                     appended = true;
                 }
                 if appended {
@@ -442,13 +447,12 @@ impl App {
         raw_output: Option<Value>,
         meta: Option<Value>,
     ) {
-        let mut new_diffs: Vec<(String, Option<String>, String)> = Vec::new();
         let mut new_terminals: Vec<String> = Vec::new();
-        let mut snapshot_candidates: Vec<String> = Vec::new();
-        let (tool_id, command_hint, card_status, card_kind) = {
+        let (command_hint, was_running) = {
             let TimelineItem::ToolCall(card) = &mut self.timeline[idx] else {
                 return;
             };
+            let was_running = card.is_running();
             if let Some(t) = title.filter(|t| !t.trim().is_empty()) {
                 card.title = t;
             }
@@ -459,11 +463,10 @@ impl App {
                 card.kind = k;
             }
             if let Some(s) = status {
-                let finished = matches!(s.as_str(), "completed" | "failed");
-                if finished && card.duration_ms.is_none() {
+                card.status = s;
+                if !card.is_running() && card.duration_ms.is_none() {
                     card.duration_ms = Some(card.started_at.elapsed().as_millis());
                 }
-                card.status = s;
             }
             if let Some(locs) = locations {
                 card.locations = locs;
@@ -490,15 +493,11 @@ impl App {
                             path,
                             old_text,
                             new_text,
-                        } => {
-                            snapshot_candidates.push(path.clone());
-                            new_diffs.push((path.clone(), old_text.clone(), new_text.clone()));
-                            card.diffs.push(ToolDiffItem {
-                                path,
-                                old_text,
-                                new_text,
-                            });
-                        }
+                        } => card.diffs.push(ToolDiffItem {
+                            path,
+                            old_text,
+                            new_text,
+                        }),
                         ToolCallContent::Terminal { terminal_id } => {
                             new_terminals.push(terminal_id.clone());
                             card.terminal_ids.push(terminal_id);
@@ -506,9 +505,6 @@ impl App {
                         ToolCallContent::Unknown => {}
                     }
                 }
-            }
-            for loc in &card.locations {
-                snapshot_candidates.push(loc.path.clone());
             }
             if card.title.is_empty() {
                 card.title = card
@@ -525,80 +521,44 @@ impl App {
                 .and_then(|r| r.get("command").and_then(|c| c.as_str()))
                 .map(String::from)
                 .unwrap_or_else(|| card.title.clone());
-            (
-                card.tool_call_id.clone(),
-                cmd,
-                card.status.clone(),
-                card.kind.clone(),
-            )
+            (cmd, was_running)
         };
-
-        if !self.replaying
-            && matches!(card_status.as_str(), "pending" | "in_progress")
-            && matches!(card_kind.as_str(), "edit" | "delete" | "move")
-        {
-            let entry = self
-                .pending_tool_snapshots
-                .entry(tool_id.clone())
-                .or_default();
-            for raw_path in snapshot_candidates {
-                let norm = normalize_fs_path(&raw_path, &self.cwd)
-                    .to_string_lossy()
-                    .into_owned();
-                if !entry.iter().any(|(p, _)| p == &norm) {
-                    let disk = std::fs::read_to_string(&norm).ok();
-                    entry.push((norm, disk));
-                }
-            }
-        }
+        self.track_file_edits(idx, was_running);
 
         for tid in new_terminals {
             self.terminal_owner.insert(tid, idx);
-        }
-        let turn_user_idx = self.current_turn_user_idx();
-        for (path, old, new) in new_diffs {
-            let stats = count_diff(old.as_deref(), &new);
-            let norm = normalize_fs_path(&path, &self.cwd)
-                .to_string_lossy()
-                .into_owned();
-            if !self.replaying
-                && let Some(t_idx) = turn_user_idx
-            {
-                let snap = self
-                    .pending_tool_snapshots
-                    .get_mut(&tool_id)
-                    .and_then(|vec| {
-                        vec.iter()
-                            .position(|(p, _)| p == &norm)
-                            .map(|pos| vec.remove(pos).1)
-                    });
-                let restore = match snap {
-                    Some(exact) => FileRestoreContent::Exact(exact),
-                    None if old.is_none() => FileRestoreContent::Exact(None),
-                    None => FileRestoreContent::ReverseDiff {
-                        old_text: old.clone(),
-                        new_text: new.clone(),
-                    },
-                };
-                self.file_undo_log.push(FileEditRecord {
-                    turn_user_idx: t_idx,
-                    path: norm,
-                    restore,
-                    fs_stats: None,
-                });
-            }
-            self.file_changes
-                .entry(path)
-                .or_default()
-                .insert(tool_id.clone(), stats);
-        }
-        if matches!(card_status.as_str(), "completed" | "failed" | "cancelled") {
-            self.pending_tool_snapshots.remove(&tool_id);
         }
         if let Some(m) = meta {
             self.apply_terminal_meta(idx, &m, &command_hint);
         }
         self.touch(idx);
+    }
+
+    /// Tells the undo log about the files a tool call is going to change or has changed.
+    fn track_file_edits(&mut self, idx: usize, was_running: bool) {
+        let TimelineItem::ToolCall(card) = &self.timeline[idx] else {
+            return;
+        };
+        let resolve = |path: &str| normalize_fs_path(path, &self.cwd);
+        let diffs: Vec<(PathBuf, &ToolDiffItem)> =
+            card.diffs.iter().map(|d| (resolve(&d.path), d)).collect();
+        let completed = card.status == "completed";
+        match (card.is_running(), self.replaying) {
+            (true, false) => {
+                let mut paths: Vec<PathBuf> = diffs.into_iter().map(|(path, _)| path).collect();
+                if matches!(card.kind.as_str(), "edit" | "delete" | "move") {
+                    paths.extend(card.locations.iter().map(|l| resolve(&l.path)));
+                }
+                self.undo_log
+                    .watch(&card.tool_call_id, card.kind == "move", paths);
+            }
+            (false, true) if completed && was_running => self.undo_log.note_replayed(&diffs),
+            (false, false) if was_running => {
+                self.undo_log
+                    .finish_tool(&card.tool_call_id, completed, &diffs);
+            }
+            _ => {}
+        }
     }
 
     /// Zed-style `_meta.terminal_info` / `terminal_output` / `terminal_exit` tool-call extensions.
@@ -693,5 +653,34 @@ pub(super) fn subagent_state_label(state: &Value) -> (String, bool) {
         }
         "requires_action" => ("needs input".to_string(), true),
         other => (other.to_string(), false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_replayed_session_is_named_after_its_whole_first_message() {
+        let mut app = test_app();
+        app.replaying = true;
+        for (kind, text) in [
+            ("user_message_chunk", "Fix the "),
+            ("user_message_chunk", "parser"),
+            ("agent_message_chunk", "Done"),
+            ("user_message_chunk", "Thanks"),
+        ] {
+            app.apply_session_update(SessionNotification {
+                session_id: "s".into(),
+                update: SessionUpdate::from_value(json!({
+                    "sessionUpdate": kind,
+                    "content": { "type": "text", "text": text },
+                })),
+            });
+        }
+        assert_eq!(app.timeline.len(), 3);
+        assert_eq!(app.session_title.as_deref(), Some("Fix the parser"));
     }
 }

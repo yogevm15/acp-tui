@@ -878,7 +878,7 @@ fn generation_only_tps_excludes_ttft_and_tool_waits_and_renders_per_task() {
 #[test]
 fn undo_and_rewind_restore_files_truncate_timeline_and_edit_prompt() {
     use crate::acp::client::AcpEvent;
-    use crate::acp::fs_handler::FileWriteRecord;
+    use crate::acp::fs_handler::{FileContent, FileWriteRecord};
     use crate::acp::types::{
         ContentBlock, ContentChunk, SessionNotification, SessionUpdate, ToolCallContent,
         ToolCallEvent, ToolCallLocation, ToolCallUpdateEvent,
@@ -903,8 +903,8 @@ fn undo_and_rewind_restore_files_truncate_timeline_and_edit_prompt() {
     });
     std::fs::write(&existing, "v1\n").unwrap();
     app.handle_acp(AcpEvent::FileWritten(FileWriteRecord {
-        path: existing.to_string_lossy().into_owned(),
-        old_text: Some("v0\n".into()),
+        path: existing.clone(),
+        before: FileContent::Bytes(b"v0\n".to_vec()),
         new_text: "v1\n".into(),
     }));
     app.push_item(TimelineItem::AssistantMessage {
@@ -963,8 +963,8 @@ fn undo_and_rewind_restore_files_truncate_timeline_and_edit_prompt() {
 
     std::fs::write(&created, "brand new\n").unwrap();
     app.handle_acp(AcpEvent::FileWritten(FileWriteRecord {
-        path: created.to_string_lossy().into_owned(),
-        old_text: None,
+        path: created.clone(),
+        before: FileContent::Missing,
         new_text: "brand new\n".into(),
     }));
     app.apply_session_update(SessionNotification {
@@ -1001,8 +1001,8 @@ fn undo_and_rewind_restore_files_truncate_timeline_and_edit_prompt() {
     });
     std::fs::write(&existing, "v2b\n").unwrap();
     app.handle_acp(AcpEvent::FileWritten(FileWriteRecord {
-        path: existing.to_string_lossy().into_owned(),
-        old_text: Some("v1\n".into()),
+        path: existing.clone(),
+        before: FileContent::Bytes(b"v1\n".to_vec()),
         new_text: "v2b\n".into(),
     }));
     app.push_item(TimelineItem::AssistantMessage {
