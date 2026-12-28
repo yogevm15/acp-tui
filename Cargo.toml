@@ -2,13 +2,14 @@
 name = "acp-tui"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
 description = "Full-featured Terminal UI client for the Agent Client Protocol (ACP)"
 license = "Apache-2.0"
 
 [dependencies]
 anyhow = "1.0"
 base64 = "0.22"
-chrono = { version = "0.4", features = ["serde"] }
+chrono = "0.4"
 clap = { version = "4.5", features = ["derive", "env"] }
 crossterm = { version = "0.28", features = ["event-stream", "bracketed-paste"] }
 dirs = "6.0"
@@ -22,8 +23,37 @@ serde_json = { version = "1.0", features = ["preserve_order"] }
 similar = { version = "2.7", features = ["inline"] }
 syntect = { version = "5.2", default-features = false, features = ["default-fancy"] }
 tokio = { version = "1.44", features = ["full"] }
+unicode-segmentation = "1.12"
 unicode-width = "0.2"
 uuid = { version = "1.16", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "3.19"
+
+# These dominate drawing and highlighting, which is sluggish without optimization.
+[profile.dev.package.syntect]
+opt-level = 2
+
+[profile.dev.package.fancy-regex]
+opt-level = 2
+
+[profile.dev.package.regex-automata]
+opt-level = 2
+
+[profile.dev.package.bincode]
+opt-level = 2
+
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+
+[profile.dev.package.ratatui]
+opt-level = 2
+
+[profile.dev.package.unicode-segmentation]
+opt-level = 2
+
+[profile.dev.package.unicode-width]
+opt-level = 2
+
+[profile.dev.package.similar]
+opt-level = 2

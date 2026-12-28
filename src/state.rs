@@ -1,10 +1,8 @@
 use crate::acp::client::{PendingElicitation, PendingPermission, RpcLogEntry};
-use crate::acp::terminal_mgr::TerminalSnapshot;
-use crate::acp::types::{
-    AvailableCommand, Cost, PlanEntry, SessionInfo, ToolCallLocation, Usage,
-};
+use crate::acp::types::{AvailableCommand, Cost, SessionInfo, ToolCallLocation, Usage};
 use chrono::{DateTime, Local};
 use ratatui::layout::Rect;
+use ratatui::text::Line;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -67,6 +65,7 @@ impl ToolCallCard {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)] // Tool calls are the common case.
 pub enum TimelineItem {
     UserMessage {
         id: String,
@@ -188,6 +187,14 @@ pub struct ToastMessage {
     pub created_at: Instant,
 }
 
+impl ToastMessage {
+    pub fn is_expired(&self) -> bool {
+        // An error is often shown nowhere else, so there must be time to read it.
+        let lifetime = if self.is_error { 8000 } else { 3500 };
+        self.created_at.elapsed() >= Duration::from_millis(lifetime)
+    }
+}
+
 // ============================================================================
 // Modals & Interactive Overlays
 // ============================================================================
@@ -231,6 +238,24 @@ pub enum PaletteAction {
 }
 
 #[derive(Debug, Clone)]
+pub struct PaletteModalState {
+    pub query: String,
+    pub items: Vec<PaletteItem>,
+    pub selected: usize,
+}
+
+impl PaletteModalState {
+    pub fn filtered_indices(&self) -> Vec<usize> {
+        let keys: Vec<String> = self
+            .items
+            .iter()
+            .map(|i| format!("{} {}", i.title, i.subtitle))
+            .collect();
+        crate::ui::fuzzy::rank_candidates(&self.query, &keys)
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct PickerEntry {
     pub id: String,
     pub label: String,
@@ -261,12 +286,28 @@ pub struct PickerModalState {
 
 impl PickerModalState {
     pub fn filtered_indices(&self) -> Vec<usize> {
+        if matches!(self.kind, PickerKind::History) {
+            return self.matching_history();
+        }
         let keys: Vec<String> = self
             .items
             .iter()
             .map(|i| format!("{} {}", i.label, i.id))
             .collect();
-        crate::ui::composer::rank_candidates(&self.query, &keys)
+        crate::ui::fuzzy::rank_candidates(&self.query, &keys)
+    }
+
+    /// Prompts that contain all words of the query, still ordered from new to old.
+    fn matching_history(&self) -> Vec<usize> {
+        let query = self.query.to_lowercase();
+        let words: Vec<&str> = query.split_whitespace().collect();
+        let matches = |prompt: &str| {
+            let prompt = prompt.to_lowercase();
+            words.iter().all(|w| prompt.contains(w))
+        };
+        (0..self.items.len())
+            .filter(|&i| words.is_empty() || matches(&self.items[i].id))
+            .collect()
     }
 }
 
@@ -276,6 +317,8 @@ pub struct SessionPickerState {
     pub sessions: Vec<SessionInfo>,
     pub selected: usize,
     pub loading: bool,
+    /// The session that is deleted if the user confirms it.
+    pub confirm_delete: Option<String>,
 }
 
 impl SessionPickerState {
@@ -283,9 +326,22 @@ impl SessionPickerState {
         let keys: Vec<String> = self
             .sessions
             .iter()
-            .map(|s| format!("{} {} {}", s.title.as_deref().unwrap_or(""), s.cwd, s.session_id))
+            .map(|s| {
+                format!(
+                    "{} {} {}",
+                    s.title.as_deref().unwrap_or(""),
+                    s.cwd,
+                    s.session_id
+                )
+            })
             .collect();
-        crate::ui::composer::rank_candidates(&self.query, &keys)
+        crate::ui::fuzzy::rank_candidates(&self.query, &keys)
+    }
+
+    pub fn remove(&mut self, session_id: &str) {
+        self.sessions.retain(|s| s.session_id != session_id);
+        let shown = self.filtered_indices().len();
+        self.selected = self.selected.min(shown.saturating_sub(1));
     }
 }
 
@@ -310,18 +366,51 @@ pub struct PermissionModalState {
     pub pending: PendingPermission,
     pub selected: usize,
     pub diff_scroll: usize,
+    pub detail: Option<PermissionDetail>,
 }
 
+/// The rendered command or diff that a permission is about.
+#[derive(Debug)]
+pub struct PermissionDetail {
+    pub key: PermissionDetailKey,
+    pub header: Line<'static>,
+    pub lines: Vec<Line<'static>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PermissionDetailKey {
+    pub card_rev: Option<u64>,
+    pub width: usize,
+    pub epoch: u64,
+}
+
+/// JSON type of a value that is entered as text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputType {
+    Text,
+    Integer,
+    Number,
+}
+
+/// `None` in a field means that the user has not answered it. Options are `(value, label)`.
 #[derive(Debug, Clone)]
 pub enum ElicitationFieldKind {
-    Text,
-    Number { integer: bool },
-    Boolean,
-    SingleSelect { options: Vec<(String, String)> }, // (value, label)
+    Input {
+        text: String,
+        ty: InputType,
+        /// Whether the text is a comma-separated list, for arrays without fixed options.
+        list: bool,
+    },
+    Boolean(Option<bool>),
+    SingleSelect {
+        options: Vec<(String, String)>,
+        selected: Option<usize>,
+    },
     MultiSelect {
         options: Vec<(String, String)>,
         checked: Vec<bool>,
         cursor: usize,
+        answered: bool,
     },
 }
 
@@ -332,15 +421,22 @@ pub struct ElicitationField {
     pub description: Option<String>,
     pub required: bool,
     pub kind: ElicitationFieldKind,
-    pub text_val: String,
-    pub bool_val: bool,
-    pub select_idx: usize,
+}
+
+/// Progress of opening the link of a URL elicitation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkState {
+    NotOpened,
+    Opening,
+    /// The browser could not be started, so the user has to open the link by hand.
+    Failed,
 }
 
 #[derive(Debug)]
 pub struct ElicitationModalState {
     pub pending: PendingElicitation,
     pub is_url_mode: bool,
+    pub link: LinkState,
     pub fields: Vec<ElicitationField>,
     pub focused_field: usize,
 }
@@ -364,37 +460,14 @@ pub struct RewindModalState {
 impl RewindModalState {
     pub fn filtered_indices(&self) -> Vec<usize> {
         let keys: Vec<String> = self.entries.iter().map(|e| e.text.clone()).collect();
-        crate::ui::composer::rank_candidates(&self.query, &keys)
+        crate::ui::fuzzy::rank_candidates(&self.query, &keys)
     }
 }
 
-#[derive(Debug, Clone)]
-pub enum FileRestoreContent {
-    /// Exact full-file content before the edit (`None` = file did not exist before).
-    Exact(Option<String>),
-    /// Fallback when a tool only emitted a diff hunk after execution.
-    ReverseDiff {
-        old_text: Option<String>,
-        new_text: String,
-    },
-}
-
-#[derive(Debug, Clone)]
-pub struct FileEditRecord {
-    pub turn_user_idx: usize,
-    pub path: String,
-    pub restore: FileRestoreContent,
-    /// When produced by `fs/write_text_file`, tracks sidebar `file_changes` stats.
-    pub fs_stats: Option<(String, (usize, usize))>,
-}
-
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // There is only one.
 pub enum ActiveModal {
-    CommandPalette {
-        query: String,
-        items: Vec<PaletteItem>,
-        selected: usize,
-    },
+    CommandPalette(PaletteModalState),
     Picker(PickerModalState),
     Sessions(SessionPickerState),
     Rewind(RewindModalState),
@@ -409,7 +482,7 @@ pub enum ActiveModal {
 // Autocomplete Popup State (Inline above Composer for `/` and `@`)
 // ============================================================================
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompletionPopupKind {
     SlashCommand,
     CommandArg,
@@ -428,6 +501,8 @@ pub struct CompletionCandidate {
 #[derive(Debug, Clone)]
 pub struct CompletionPopup {
     pub kind: CompletionPopupKind,
+    /// What was typed when these candidates were found.
+    pub query: String,
     pub candidates: Vec<CompletionCandidate>,
     pub selected: usize,
 }
@@ -458,7 +533,11 @@ impl SlashCommandDef {
         Self {
             name: cmd.name.trim_start_matches('/').to_string(),
             description: cmd.description.clone(),
-            hint: cmd.input.as_ref().map(|i| i.hint.clone()).filter(|h| !h.is_empty()),
+            hint: cmd
+                .input
+                .as_ref()
+                .map(|i| i.hint.clone())
+                .filter(|h| !h.is_empty()),
             is_builtin_ui: false,
         }
     }
@@ -471,44 +550,36 @@ pub fn merge_rpc_log(logs: &mut Vec<RpcLogEntry>, entry: RpcLogEntry) {
     logs.push(entry);
 }
 
-pub fn update_terminal_map(
-    terminals: &mut HashMap<String, TerminalSnapshot>,
-    snap: TerminalSnapshot,
-) {
-    terminals.insert(snap.terminal_id.clone(), snap);
-}
-
-pub fn update_plan_entries(target: &mut Vec<PlanEntry>, entries: Vec<PlanEntry>) {
-    *target = entries;
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TimelinePos {
     pub line: usize,
     pub col: usize,
 }
 
+/// Selected text, from `anchor` to `focus`, both inclusive.
 #[derive(Debug, Clone)]
 pub enum SelectionState {
+    /// Part of the conversation. It moves with the text when the view scrolls.
     Timeline {
         anchor: TimelinePos,
         focus: TimelinePos,
-        moved: bool,
-        pending_toggle: Option<(usize, Option<usize>)>,
+        /// The step to expand or collapse if this turns out to be a click.
+        clicked_step: Option<usize>,
     },
+    /// Screen cells `(column, row)` within one region, such as the sidebar.
     Screen {
         region: Rect,
         anchor: (u16, u16),
         focus: (u16, u16),
-        moved: bool,
     },
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct ScreenTextBuffer {
-    pub width: u16,
-    pub height: u16,
-    pub cells: Vec<Option<String>>,
+/// The left mouse button is down.
+#[derive(Debug, Clone, Copy)]
+pub struct MouseDrag {
+    /// The cell where the button was pressed.
+    pub origin: (u16, u16),
+    pub moved: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -530,7 +601,6 @@ pub struct TimelineHitMap {
     pub jump_pill_rect: Option<Rect>,
     pub completion_rect: Option<Rect>,
     pub toast_rects: Vec<Rect>,
-    pub inner_y: u16,
     pub visible_start: usize,
     pub spans: Vec<TimelineHitSpan>,
 }

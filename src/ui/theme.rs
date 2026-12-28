@@ -32,14 +32,20 @@ pub struct Theme {
 
 impl Theme {
     pub fn by_name(name: &str) -> Self {
-        match name.trim().to_lowercase().as_str() {
+        Self::find(name).unwrap_or_else(Self::opencode_dark)
+    }
+
+    /// The theme with this id or alias.
+    pub fn find(name: &str) -> Option<Self> {
+        Some(match name.trim().to_lowercase().as_str() {
+            "opencode" => Self::opencode_dark(),
             "claude" | "anthropic" | "warm" => Self::claude_warm(),
             "catppuccin" | "mocha" => Self::catppuccin_mocha(),
             "kanagawa" => Self::kanagawa(),
             "nord" => Self::nord(),
             "light" | "solarized-light" => Self::crisp_light(),
-            _ => Self::opencode_dark(),
-        }
+            _ => return None,
+        })
     }
 
     pub fn all() -> Vec<Self> {
