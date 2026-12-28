@@ -29,6 +29,30 @@ uuid = { version = "1.16", features = ["v4"] }
 [dev-dependencies]
 tempfile = "3.19"
 
-# Dependencies (syntect, ratatui, ...) are slow enough unoptimized to make debug builds sluggish.
-[profile.dev.package."*"]
+# These dominate drawing and highlighting, which is sluggish without optimization.
+[profile.dev.package.syntect]
+opt-level = 2
+
+[profile.dev.package.fancy-regex]
+opt-level = 2
+
+[profile.dev.package.regex-automata]
+opt-level = 2
+
+[profile.dev.package.bincode]
+opt-level = 2
+
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+
+[profile.dev.package.ratatui]
+opt-level = 2
+
+[profile.dev.package.unicode-segmentation]
+opt-level = 2
+
+[profile.dev.package.unicode-width]
+opt-level = 2
+
+[profile.dev.package.similar]
 opt-level = 2
