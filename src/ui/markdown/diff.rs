@@ -3,7 +3,7 @@
 use super::strip_ansi;
 use super::wrap::truncate;
 use crate::ui::cells;
-use crate::ui::selectable::decoration;
+use crate::ui::selectable::{continuation, decoration};
 use crate::ui::theme::Theme;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -167,10 +167,17 @@ impl LineStyle<'_> {
         };
         let first = self.gutter(&number(change.old_index()), &number(change.new_index()));
         let gutters = std::iter::once(first).chain(std::iter::repeat_with(|| self.gutter("", "")));
-        rows.iter()
+        rows.into_iter()
             .zip(gutters)
-            .map(|(row, gutter)| {
-                Line::from(vec![gutter, Span::styled(format!(" {sign} {row}"), style)])
+            .enumerate()
+            .map(|(i, (row, gutter))| {
+                let sign = Span::styled(format!(" {sign} "), style);
+                let row = Span::styled(row, style);
+                if i == 0 {
+                    Line::from(vec![gutter, sign, row])
+                } else {
+                    continuation(Line::from(vec![gutter, decoration(sign), row]), false)
+                }
             })
             .collect()
     }
@@ -197,6 +204,8 @@ impl LineStyle<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::TimelinePos;
+    use crate::ui::selectable::copy_text;
     use std::time::Instant;
 
     fn render(old: Option<&str>, new: &str) -> Vec<String> {
@@ -213,6 +222,13 @@ mod tests {
         let full = render(None, &line);
         assert_eq!(full.len(), 3);
         assert!(full[1].ends_with("012345") && full[2].starts_with("          │ + 6789"));
+        let full = render_unified_diff(None, &line, 60, None, &Theme::opencode_dark());
+        let start = TimelinePos { line: 1, col: 0 };
+        let end = TimelinePos {
+            line: 2,
+            col: usize::MAX,
+        };
+        assert_eq!(copy_text(&full.lines, start, end), format!(" + {line}"));
         let preview = render_unified_diff(None, &line, 60, Some(5), &Theme::opencode_dark());
         assert_eq!(preview.lines.len(), 2);
         assert!(preview.lines[1].to_string().ends_with('…'));
