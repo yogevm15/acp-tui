@@ -19,7 +19,7 @@ pub struct Cli {
     pub agent: Option<String>,
 
     /// Path to the acp.json file
-    #[arg(long = "acp-json")]
+    #[arg(long = "acp-json", global = true)]
     pub acp_json: Option<PathBuf>,
 
     /// Working directory for the session (defaults to current directory)

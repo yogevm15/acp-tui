@@ -840,7 +840,6 @@ fn generation_only_tps_excludes_ttft_and_tool_waits_and_renders_per_task() {
     // 300 chars / 4 = 75 tokens over 1.5s = 50.0 tok/s
     assert!((est_tps - 50.0).abs() < 0.01);
 
-    // Sub-20ms IPC bursts do not produce bogus huge TPS values.
     // A burst has no meaningful rate.
     assert!(compute_turn_tps(Duration::from_millis(5), 1, 100, Some(&usage)).is_none());
     assert!(compute_turn_tps(Duration::from_millis(300), 9, 9000, Some(&usage)).is_none());
@@ -865,22 +864,14 @@ fn generation_only_tps_excludes_ttft_and_tool_waits_and_renders_per_task() {
     app.last_turn_tps = Some((60.0, false));
     app.usage.last_turn_usage = Some(usage);
 
-    let backend = ratatui::backend::TestBackend::new(120, 30);
-    let mut terminal = ratatui::Terminal::new(backend).unwrap();
-    terminal
-        .draw(|f| crate::ui::render::draw(f, &mut app))
-        .unwrap();
-    let buf = terminal.backend().buffer();
-    let screen: String = (0..buf.area.height)
-        .map(|y| {
-            (0..buf.area.width)
-                .map(|x| buf[(x, y)].symbol())
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(screen.contains("✓ Done in 6s · 60.0 tok/s (90 out in 1.5s)"));
-    assert!(screen.contains("✓ Done in 6s · 60.0 tok/s · 500 tokens"));
+    let summary = "✓ Done in 6s · 60.0 tok/s (90 out in 1.5s)";
+    let activity = "✓ Done in 6s · 60.0 tok/s · 500 tokens";
+    let shown = screen(&mut app, 120, 30).concat();
+    assert!(shown.contains(summary));
+    assert!(!shown.contains(activity), "not twice in a row");
+    app.info("something else");
+    let shown = screen(&mut app, 120, 30).concat();
+    assert!(shown.contains(summary) && shown.contains(activity));
 }
 
 #[test]

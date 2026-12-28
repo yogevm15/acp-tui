@@ -458,7 +458,7 @@ pub(super) fn render_tool_text(
     color: Color,
     t: &Theme,
 ) -> Vec<Line<'static>> {
-    let text = strip_ansi(text);
+    let text = replay_output(text);
     let plain =
         matches!(kind, "read" | "search" | "execute" | "delete" | "move") && !text.contains("```");
     match strip_fence(&text).or(plain.then_some(text.as_str())) {
@@ -518,7 +518,8 @@ fn tool_header(
 ) -> Line<'static> {
     let t = ctx.theme;
     let badge = card.kind_badge();
-    let dur = match card.duration_ms {
+    // Replayed tools are updated within a moment, which says nothing about their duration.
+    let dur = match card.duration_ms.filter(|&ms| ms >= 10) {
         Some(ms) if ms >= 1000 => format!(" · {:.1}s", ms as f64 / 1000.0),
         Some(ms) => format!(" · {ms}ms"),
         None => String::new(),
@@ -662,7 +663,7 @@ fn terminal_output_lines(
             .nth(COLLAPSED_OUTPUT_LINES - 1)
             .map_or(0, |(i, _)| i + 1)
     };
-    let text = strip_ansi(&output[start..]);
+    let text = replay_output(&output[start..]);
     if text.trim().is_empty() && start == 0 {
         return Vec::new();
     }
@@ -693,9 +694,9 @@ fn text_output_lines(
     if !texts.is_empty() {
         for id in &card.terminal_ids {
             if let Some(term) = ctx.terminals.get(id) {
-                let output = strip_ansi(&term.output);
+                let output = replay_output(&term.output);
                 texts.retain(|text| {
-                    let text = strip_ansi(text);
+                    let text = replay_output(text);
                     !output.contains(strip_fence(&text).unwrap_or(&text).trim())
                 });
             }
@@ -898,7 +899,10 @@ pub(super) fn welcome_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     for (k, v) in tips {
         lines.push(Line::from(vec![
             Span::styled(format!("  {k:<16}"), Style::default().fg(t.accent)),
-            Span::styled(v.to_string(), Style::default().fg(t.text_muted)),
+            Span::styled(
+                truncate_w(v, width.saturating_sub(18)),
+                Style::default().fg(t.text_muted),
+            ),
         ]));
     }
     lines
@@ -1051,7 +1055,10 @@ pub(super) fn draw_timeline(
     app.timeline_hit.spans = layout_timeline(app, text_area.width);
     let total = match app.timeline_hit.spans.last() {
         Some(span) => span.end_line,
-        None => welcome_lines(app, text_area.width as usize).len(),
+        // Cut off at the end if it does not fit.
+        None => welcome_lines(app, text_area.width as usize)
+            .len()
+            .min(height),
     };
 
     let max_scroll = total.saturating_sub(height);

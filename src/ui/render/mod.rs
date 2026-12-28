@@ -12,7 +12,9 @@ use crate::acp::terminal_mgr::TerminalSnapshot;
 use crate::app::{App, short_id};
 use crate::state::*;
 use crate::ui::composer::WrappedInput;
-use crate::ui::markdown::{render_markdown, render_unified_diff, strip_ansi, wrap_styled_spans};
+use crate::ui::markdown::{
+    render_markdown, render_unified_diff, replay_output, strip_ansi, wrap_styled_spans,
+};
 use crate::ui::selectable::{decoration, selected_columns, selected_ranges, selected_rows};
 use crate::ui::theme::Theme;
 use composer::*;
@@ -82,7 +84,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
-            Constraint::Min(3),
+            // The input needs its rows even on very short terminals.
+            Constraint::Min(if area.height < 9 { 0 } else { 3 }),
             Constraint::Length(queue_h),
             Constraint::Length(1),
             Constraint::Length(comp_h),
@@ -113,13 +116,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if app.completion.is_some() && app.modal.is_none() {
         app.timeline_hit.completion_rect = draw_completion(f, app, rows[4]);
     }
+    if app.modal.is_some() {
+        draw_modal(f, app, area);
+    }
     // Without the toasts, as they must not end a selection that they cover: copying shows one.
     capture_screen(f, app);
     app.timeline_hit.toast_rects = draw_toasts(f, app, rows[1]);
-    if app.modal.is_some() {
-        draw_modal(f, app, area);
-        capture_screen(f, app);
-    }
     replace_control_characters(f.buffer_mut());
 
     app.clear_changed_selection(selected.as_deref());
@@ -282,7 +284,11 @@ fn draw_activity(f: &mut Frame, app: &App, area: Rect, sidebar_visible: bool) {
             "Disconnected — ctrl+p → Reconnect",
             Style::default().fg(t.error),
         ));
-    } else if let Some(d) = app.last_turn_duration {
+    } else if let Some(d) = app.last_turn_duration
+        // The summary at the end of the timeline says the same.
+        && (app.scroll_from_bottom > 0
+            || !matches!(app.timeline.last(), Some(TimelineItem::TurnSummary { .. })))
+    {
         let mut s = if app.last_turn_cancelled {
             format!("⊘ Interrupted after {}", fmt_turn_duration(d))
         } else {
@@ -510,6 +516,35 @@ mod tests {
         let text = screen(&mut app, 120, 30).join("\n");
         assert_eq!(text.matches("1.50 EUR").count(), 2);
         assert!(!text.contains('$'));
+    }
+
+    #[test]
+    fn the_input_is_visible_on_short_terminals() {
+        let mut app = test_app();
+        app.composer.set_text("hello");
+        for height in 6..12 {
+            let shown = screen(&mut app, 80, height).join("\n");
+            assert!(shown.contains("› hello"), "at height {height}:\n{shown}");
+        }
+    }
+
+    #[test]
+    fn dialogs_do_not_cover_toasts() {
+        let mut app = test_app();
+        app.handle_key(crate::test_support::ctrl('p'));
+        app.toast("\"Age\" must be a whole number", true);
+        let shown = screen(&mut app, 80, 24).join("\n");
+        assert!(shown.contains("must be a whole number"), "{shown}");
+    }
+
+    #[test]
+    fn hints_lose_whole_parts_on_narrow_terminals() {
+        let mut app = test_app();
+        // The border below the input is the last but one row.
+        let hint = |app: &mut App, width| screen(app, width, 20)[18].clone();
+        assert!(hint(&mut app, 60).contains(" enter send · shift+enter newline "));
+        assert!(hint(&mut app, 32).contains("─ shift+enter newline ╯"));
+        assert!(!hint(&mut app, 16).contains("newline"));
     }
 
     #[test]

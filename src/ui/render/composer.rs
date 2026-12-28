@@ -11,24 +11,27 @@ pub(super) fn draw_composer(f: &mut Frame, app: &mut App, area: Rect, input: &Wr
     } else {
         mode_color
     };
-    let mut title = vec![Span::raw(" ")];
+    let mut title = Vec::new();
     if let Some(m) = app.current_mode_label() {
         title.push(Span::styled(
-            m,
+            format!(" {m} "),
             Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
         ));
-        title.push(Span::raw(" "));
     }
     if app.auto_approve {
         title.push(Span::styled(
-            "⚠ auto-approve ",
+            " ⚠ auto-approve ",
             Style::default().fg(t.warning),
         ));
     }
     let hint = if app.busy {
-        " enter: steer/queue · esc: interrupt "
+        "enter: steer/queue · esc: interrupt"
     } else {
-        " enter send · shift+enter newline "
+        "enter send · shift+enter newline"
+    };
+    let hint = match fit_hints(hint, area.width.saturating_sub(4) as usize) {
+        "" => String::new(),
+        hint => format!(" {hint} "),
     };
     let block = Block::default()
         .borders(Borders::ALL)

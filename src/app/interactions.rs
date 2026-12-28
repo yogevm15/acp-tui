@@ -8,6 +8,8 @@ const RECENT_TYPING: Duration = Duration::from_millis(1000);
 
 /// How long the user must stop typing before a request accepts an answer.
 const TYPING_PAUSE: Duration = Duration::from_millis(500);
+/// How long a permission dialog that follows another one ignores answers.
+const READING_PAUSE: Duration = Duration::from_millis(400);
 
 impl App {
     /// Whether a request belongs to a turn that the user is interrupting.
@@ -154,6 +156,10 @@ impl App {
     /// Sends keys to the input that the user was still typing when a request appeared. Returns
     /// whether the key was consumed.
     pub(super) fn redirect_typing(&mut self, key: KeyEvent) -> bool {
+        if self.is_early_answer(&key) {
+            self.follow_up_at = Some(Instant::now());
+            return true;
+        }
         if !self.modal_is_interaction() || !self.typing_guard_active() {
             return false;
         }
@@ -164,6 +170,18 @@ impl App {
         }
         self.note_redirected_typing();
         true
+    }
+
+    /// Whether a key would answer a permission request that only just took the place of another,
+    /// so that a double press or key repeat does not approve what nobody has read.
+    fn is_early_answer(&self, key: &KeyEvent) -> bool {
+        let answers = key.code == KeyCode::Enter || is_typing(key);
+        answers
+            && !self.typing_guard_active()
+            && matches!(self.modal, Some(ActiveModal::Permission(_)))
+            && self
+                .follow_up_at
+                .is_some_and(|t| t.elapsed() < READING_PAUSE)
     }
 
     /// Restarts the wait for a pause.
@@ -181,6 +199,7 @@ impl App {
             self.last_typed_at = None;
         }
         self.show_next_interaction();
+        self.follow_up_at = Some(Instant::now());
     }
 
     pub(super) fn cancel_all_interactions(&mut self) {
@@ -611,8 +630,11 @@ mod tests {
         let mut first = ask(&mut app, ALL_KINDS);
         let mut second = ask(&mut app, ALL_KINDS);
         app.handle_key(key(KeyCode::Enter));
-        app.handle_key(key(KeyCode::Char('2')));
+        app.handle_key(key(KeyCode::Enter));
         assert_eq!(chosen(&mut first), "allow_once");
+        assert!(second.try_recv().is_err(), "a double press answers once");
+        app.follow_up_at = Instant::now().checked_sub(READING_PAUSE);
+        app.handle_key(key(KeyCode::Char('2')));
         assert_eq!(chosen(&mut second), "allow_always");
         assert!(app.modal.is_none());
     }

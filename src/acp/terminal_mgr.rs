@@ -278,8 +278,11 @@ impl TerminalManager {
 
             // Background jobs outlive the command until the agent is done with the terminal.
             if !killed && process::has_leftover_group(pid) {
-                let _ = kill_rx.await;
-                process::hang_up_leftover_group(pid);
+                tokio::select! {
+                    _ = &mut kill_rx => process::hang_up_leftover_group(pid),
+                    // Once the group is gone its id can belong to somebody else.
+                    _ = process::wait_for_leftover_group(pid) => {}
+                }
             }
         });
 

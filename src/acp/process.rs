@@ -1,5 +1,6 @@
 //! Child process helpers shared by the agent connection and client-side terminals.
 
+use std::time::Duration;
 use tokio::process::{Child, Command};
 
 /// Puts the child in its own process group so that [`kill_group`] also reaches its descendants,
@@ -59,6 +60,13 @@ pub fn has_leftover_group(pid: Option<u32>) -> bool {
         let _ = pid;
         false
     };
+}
+
+/// Waits until no process remains in the group of a reaped leader.
+pub async fn wait_for_leftover_group(pid: Option<u32>) {
+    while has_leftover_group(pid) {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 #[cfg(unix)]

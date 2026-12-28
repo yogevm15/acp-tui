@@ -131,7 +131,6 @@ impl ResolvedAgentProfile {
     pub fn to_spawn_spec(&self, cwd: PathBuf, instance: u64) -> AgentSpawnSpec {
         AgentSpawnSpec {
             instance,
-            label: self.id.clone(),
             command: self.command.clone(),
             args: self.args.clone(),
             env: self.env.clone(),

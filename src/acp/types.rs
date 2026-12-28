@@ -256,6 +256,11 @@ impl AgentCapabilities {
         self.session_capabilities.list.is_some()
     }
 
+    /// Whether an earlier session can be opened at all.
+    pub fn can_open_sessions(&self) -> bool {
+        self.load_session || self.supports_resume_session()
+    }
+
     pub fn supports_resume_session(&self) -> bool {
         self.session_capabilities.resume.is_some()
     }

@@ -216,6 +216,7 @@ async fn run_app(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut next_frame = Instant::now();
     let mut shutdown = std::pin::pin!(shutdown_signal());
+    let mut interrupt = Box::pin(tokio::signal::ctrl_c());
 
     while !app.should_quit {
         if app.dirty && Instant::now() >= next_frame {
@@ -236,6 +237,8 @@ async fn run_app(
             enter_tui(keyboard_enhanced)?;
             terminal.clear()?;
             events = EventStream::new();
+            // A Ctrl+C was meant for the command.
+            interrupt.set(tokio::signal::ctrl_c());
             app.on_external_auth_done(ok, detail);
             continue;
         }
@@ -270,6 +273,8 @@ async fn run_app(
             _ = tick.tick() => app.tick(),
             _ = tokio::time::sleep_until(next_frame.into()), if app.dirty => {}
             _ = &mut shutdown => break,
+            // Raw mode turns the key into an event, so this comes from another process.
+            _ = &mut interrupt => break,
         }
     }
     Ok(())
@@ -376,6 +381,7 @@ async fn run() -> Result<()> {
     result?;
     if let Some(sid) = &app.session_id
         && app.session_has_prompt
+        && app.caps().can_open_sessions()
     {
         let command = resume_command(
             &app.profile.id,

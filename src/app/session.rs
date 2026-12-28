@@ -106,15 +106,18 @@ impl OpenSessionTask {
             SessionAction::New | SessionAction::ContinueLast => {
                 (OpenedKind::New, "session/new", self.setup.clone())
             }
-            SessionAction::Load { session_id, cwd }
-                if self.caps.load_session || !self.caps.supports_resume_session() =>
+            SessionAction::Load { .. } | SessionAction::Resume { .. }
+                if !self.caps.can_open_sessions() =>
             {
-                (
-                    OpenedKind::Loaded,
-                    "session/load",
-                    existing(session_id, cwd),
-                )
+                return Err(RpcError::internal_error(
+                    "this agent cannot open earlier sessions",
+                ));
             }
+            SessionAction::Load { session_id, cwd } if self.caps.load_session => (
+                OpenedKind::Loaded,
+                "session/load",
+                existing(session_id, cwd),
+            ),
             SessionAction::Load { session_id, cwd } | SessionAction::Resume { session_id, cwd } => {
                 (
                     OpenedKind::Resumed,
@@ -167,7 +170,7 @@ impl OpenSessionTask {
     }
 
     async fn find_last_session(&self) -> SessionAction {
-        if !self.caps.load_session && !self.caps.supports_resume_session() {
+        if !self.caps.can_open_sessions() {
             return SessionAction::New;
         }
         let cwd = &self.setup.cwd;
@@ -534,6 +537,8 @@ impl App {
                     error.user_message()
                 ));
                 self.info("Starting a new session instead.");
+                // The messages were meant for the other conversation.
+                self.reclaim_queued();
                 self.open_session(SessionAction::New);
             }
             SessionAction::New => {
@@ -555,7 +560,10 @@ impl App {
 
     pub(super) fn on_session_opened(&mut self, opened: SessionOpened) {
         self.opening = false;
-        self.pending_action = None;
+        let action = self.pending_action.take();
+        if opened.kind == OpenedKind::New && matches!(action, Some(SessionAction::ContinueLast)) {
+            self.info("There is no session to continue here. This is a new one.");
+        }
         self.status = ConnectionStatus::Connected;
         let old = self.session_id.replace(opened.session_id.clone());
         if opened.kind == OpenedKind::Rewound
@@ -639,9 +647,6 @@ impl App {
 
         self.apply_session_overrides(opened.kind);
 
-        if let Some(prompt) = self.initial_prompt.take() {
-            self.queued.push_front(prompt.into());
-        }
         self.send_next_queued();
         self.dirty = true;
     }
@@ -946,7 +951,7 @@ mod tests {
             messages,
             [
                 "Skipped agent \"X\"",
-                "Could not open the session: Method not found",
+                "Could not open the session: this agent cannot open earlier sessions",
                 "Starting a new session instead.",
             ]
         );

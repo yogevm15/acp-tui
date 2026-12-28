@@ -62,17 +62,25 @@ pub(super) fn centered(area: Rect, w: u16, h: u16) -> Rect {
     }
 }
 
-pub(super) fn modal_block(title: &str, hint: &str, t: &Theme) -> Block<'static> {
-    dialog_block(title, hint, t.border_focused, t.primary, t)
+/// Draws the frame of a dialog and returns the area inside it.
+fn draw_modal_block(f: &mut Frame, title: &str, hint: &str, area: Rect, t: &Theme) -> Rect {
+    let block = dialog_block(title, hint, area.width, t.border_focused, t.primary, t);
+    draw_block(f, block, area)
 }
 
 fn dialog_block(
     title: &str,
     hint: &str,
+    width: u16,
     border: Color,
     title_fg: Color,
     t: &Theme,
 ) -> Block<'static> {
+    // The hint has a space on each side of it, between the corners.
+    let hint = match fit_hints(hint, width.saturating_sub(4) as usize) {
+        "" => String::new(),
+        hint => format!(" {hint} "),
+    };
     Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -82,11 +90,7 @@ fn dialog_block(
             Style::default().fg(title_fg).add_modifier(Modifier::BOLD),
         ))
         .title_bottom(
-            Line::from(Span::styled(
-                format!(" {hint} "),
-                Style::default().fg(t.text_dim),
-            ))
-            .right_aligned(),
+            Line::from(Span::styled(hint, Style::default().fg(t.text_dim))).right_aligned(),
         )
         .style(Style::default().bg(t.surface))
 }
@@ -193,8 +197,13 @@ fn draw_filter_list(
 
 fn draw_palette(f: &mut Frame, app: &App, p: &PaletteModalState, area: Rect) -> Rect {
     let t = &app.theme;
-    let block = modal_block("Commands", "↑↓ select · enter run · esc close", t);
-    let inner = draw_block(f, block, centered(area, 80, 22));
+    let inner = draw_modal_block(
+        f,
+        "Commands",
+        "↑↓ select · enter run · esc close",
+        centered(area, 80, 22),
+        t,
+    );
     let width = inner.width as usize;
     let filtered = p.filtered_indices();
     let list = FilterList {
@@ -228,8 +237,13 @@ fn draw_palette(f: &mut Frame, app: &App, p: &PaletteModalState, area: Rect) -> 
 fn draw_picker(f: &mut Frame, app: &App, p: &PickerModalState, area: Rect) -> Rect {
     let t = &app.theme;
     let height = (p.items.len().min(24) as u16 + 6).clamp(8, 24);
-    let block = modal_block(&p.title, "type to filter · enter select · esc close", t);
-    let inner = draw_block(f, block, centered(area, 76, height));
+    let inner = draw_modal_block(
+        f,
+        &p.title,
+        "type to filter · enter select · esc close",
+        centered(area, 76, height),
+        t,
+    );
     let width = inner.width as usize;
     let filtered = p.filtered_indices();
     let list = FilterList {
@@ -278,8 +292,13 @@ fn draw_picker(f: &mut Frame, app: &App, p: &PickerModalState, area: Rect) -> Re
 
 fn draw_sessions(f: &mut Frame, app: &App, s: &SessionPickerState, area: Rect) -> Rect {
     let t = &app.theme;
-    let block = modal_block("Sessions", "enter open · ctrl+d delete · esc close", t);
-    let inner = draw_block(f, block, centered(area, 96, 26));
+    let inner = draw_modal_block(
+        f,
+        "Sessions",
+        "enter open · ctrl+d delete · esc close",
+        centered(area, 96, 26),
+        t,
+    );
     let width = inner.width as usize;
     let filtered = s.filtered_indices();
     let loading = format!("{} Loading sessions…", app.spinner());
@@ -346,12 +365,13 @@ fn count(n: usize, noun: &str) -> String {
 
 fn draw_rewind(f: &mut Frame, app: &App, r: &RewindModalState, area: Rect) -> Rect {
     let t = &app.theme;
-    let block = modal_block(
+    let inner = draw_modal_block(
+        f,
         "Rewind to message",
         "type to filter · ↑↓ select · enter rewind & edit · esc close",
+        centered(area, 92, 24),
         t,
     );
-    let inner = draw_block(f, block, centered(area, 92, 24));
     let width = inner.width as usize;
     let filtered = r.filtered_indices();
     let list = FilterList {
@@ -394,8 +414,13 @@ fn draw_config(f: &mut Frame, app: &App, c: &ConfigModalState, area: Rect) -> Re
     let t = &app.theme;
     let options = &app.config_options;
     let height = (options.len().min(26) as u16 + 6).clamp(8, 26);
-    let block = modal_block("Session config", "↑↓ select · enter change · esc close", t);
-    let inner = draw_block(f, block, centered(area, 80, height));
+    let inner = draw_modal_block(
+        f,
+        "Session config",
+        "↑↓ select · enter change · esc close",
+        centered(area, 80, height),
+        t,
+    );
     let width = inner.width as usize;
 
     let description = options
@@ -429,17 +454,18 @@ fn draw_config(f: &mut Frame, app: &App, c: &ConfigModalState, area: Rect) -> Re
 
 fn draw_logs(f: &mut Frame, app: &App, l: &mut LogsModalState, area: Rect) -> Rect {
     let t = &app.theme;
-    let block = modal_block(
-        "ACP protocol log",
-        "type to filter · ↑↓/pgup/pgdn scroll · esc close",
-        t,
-    );
     let outer = centered(
         area,
         area.width.saturating_sub(6),
         area.height.saturating_sub(4),
     );
-    let inner = draw_block(f, block, outer);
+    let inner = draw_modal_block(
+        f,
+        "ACP protocol log",
+        "type to filter · ↑↓/pgup/pgdn scroll · esc close",
+        outer,
+        t,
+    );
     let width = inner.width as usize;
     let filter = l.filter.to_lowercase();
     let matches = |text: &str| text.to_lowercase().contains(&filter);
@@ -662,7 +688,7 @@ fn draw_help(f: &mut Frame, app: &App, h: &mut HelpModalState, area: Rect) -> Re
     } else {
         "esc close"
     };
-    let inner = draw_block(f, modal_block("Keyboard shortcuts", hint, t), r);
+    let inner = draw_modal_block(f, "Keyboard shortcuts", hint, r, t);
 
     let max_scroll = total.saturating_sub(ih);
     h.scroll = h.scroll.min(max_scroll);
@@ -759,13 +785,19 @@ fn draw_permission(f: &mut Frame, app: &App, p: &mut PermissionModalState, area:
     if let Some(subagent) = app.subagents.iter().find(|s| s.session_id == *from) {
         title.push_str(&format!(" · {}", truncate_w(&subagent.title, 30)));
     }
+    match app.permission_queue.len() {
+        0 => {}
+        n => title.push_str(&format!(" · {n} more waiting")),
+    }
     let hint = if app.typing_guard_active() {
         TYPING_HINT
     } else {
         "↑↓ select · enter confirm · 1-9 pick · esc reject"
     };
-    let mut block = dialog_block(&title, hint, t.warning, t.warning, t);
-    if let Some(text) = hidden_detail {
+    let mut block = dialog_block(&title, hint, w, t.warning, t.warning, t);
+    let title_w = cells::width(&title) + 4;
+    let room = (w as usize).saturating_sub(title_w);
+    if let Some(text) = hidden_detail.filter(|text| cells::width(text) <= room) {
         let text = Span::styled(text, Style::default().fg(t.warning));
         block = block.title(Line::from(text).right_aligned());
     }
@@ -786,7 +818,8 @@ fn permission_option(
     } else {
         ("✗", t.error)
     };
-    let suffix = if option.kind.ends_with("_always") {
+    let named = option.name.to_lowercase().contains("always");
+    let suffix = if option.kind.ends_with("_always") && !named {
         " (always)"
     } else {
         ""
@@ -1008,7 +1041,8 @@ fn draw_elicitation(f: &mut Frame, app: &App, e: &ElicitationModalState, area: R
         LinkState::Failed => "enter done · esc decline",
     };
     let r = centered(area, w, dialog_height(body.len()));
-    let inner = draw_request_block(f, modal_block(&title, hint, t), r);
+    let block = dialog_block(&title, hint, r.width, t.border_focused, t.primary, t);
+    let inner = draw_request_block(f, block, r);
 
     // Show the whole focused field or link if it fits, and its active row in any case.
     let shown = inner.height as usize;
@@ -1242,6 +1276,7 @@ mod tests {
         let _answer = request_permission(&mut app, "child", edit("/child.txt"), OPTIONS);
         assert_eq!(app.timeline.len(), 1);
         assert!(text(&mut app, 100, 30).contains("/child.txt"));
+        app.follow_up_at = None;
         app.handle_key(key(KeyCode::Enter));
         let bare = json!({ "toolCallId": "same", "title": "Edit" });
         let _answer = request_permission(&mut app, "child", bare, OPTIONS);

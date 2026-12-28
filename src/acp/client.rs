@@ -80,7 +80,6 @@ pub enum AcpEvent {
 pub struct AgentSpawnSpec {
     /// Connection generation, echoed in every [`AgentEvent`].
     pub instance: u64,
-    pub label: String,
     pub command: String,
     pub args: Vec<String>,
     pub env: HashMap<String, String>,
@@ -195,14 +194,7 @@ impl AcpClientHandle {
             .kill_on_drop(true);
         process::isolate_group(&mut cmd);
 
-        let mut child = cmd.spawn().with_context(|| {
-            format!(
-                "Failed to launch ACP agent '{}' ({} {})",
-                spec.label,
-                spec.command,
-                spec.args.join(" ")
-            )
-        })?;
+        let mut child = cmd.spawn()?;
         let mut stdin = child.stdin.take().context("Failed to open agent stdin")?;
         let stdout = child.stdout.take().context("Failed to open agent stdout")?;
         let stderr = child.stderr.take().context("Failed to open agent stderr")?;
@@ -781,7 +773,6 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel();
         let spec = AgentSpawnSpec {
             instance: 1,
-            label: "script".into(),
             command: "/bin/sh".into(),
             args: vec!["-c".into(), script.into()],
             env: HashMap::new(),

@@ -55,6 +55,14 @@ pub(super) fn shorten_home(p: &str) -> String {
 }
 
 /// Untrusted text for a place with a single row.
+/// Drops the first of the hints separated by " · " until the rest fits into `max` cells.
+pub(super) fn fit_hints(mut hints: &str, max: usize) -> &str {
+    while crate::ui::cells::width(hints) > max {
+        hints = hints.split_once(" · ").map_or("", |(_, rest)| rest);
+    }
+    hints
+}
+
 pub(super) fn one_line(s: &str) -> String {
     strip_ansi(s).replace(['\n', '\t'], " ")
 }

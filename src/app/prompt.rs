@@ -13,7 +13,9 @@ impl App {
             if let Some(TimelineItem::ToolCall(card)) = self.timeline.get_mut(idx)
                 && card.is_running()
             {
-                card.status = tool_status.to_string();
+                // A tool that never started, for example without permission, did not complete.
+                let unstarted = card.status == "pending" && tool_status == "completed";
+                card.status = if unstarted { "cancelled" } else { tool_status }.to_string();
                 card.duration_ms
                     .get_or_insert_with(|| card.started_at.elapsed().as_millis());
                 self.touch(idx);
@@ -129,7 +131,7 @@ impl App {
             .as_ref()
             .map(|u| u.total_tokens)
             .filter(|&t| t > 0);
-        if had_ok && (!cancelled || tps.is_some()) {
+        if had_ok && !cancelled {
             let duration_ms = turn_duration.map(|d| d.as_millis()).unwrap_or(0);
             if tps.is_some()
                 || output_tokens.is_some()

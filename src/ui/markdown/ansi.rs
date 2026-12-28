@@ -6,9 +6,19 @@ use std::str::Chars;
 
 const TAB_STOP: usize = 4;
 
-/// Reduces `input` to what a terminal would show: escape sequences and control characters are
-/// removed, tabs expanded, and lines redrawn with `\r` or backspaces keep only their final text.
+/// Removes escape sequences and control characters other than newlines, and expands tabs. All text
+/// stays visible: a lone `\r` becomes a newline.
 pub fn strip_ansi(input: &str) -> String {
+    if input.contains('\r') {
+        let lines = input.replace("\r\n", "\n");
+        return replay_output(&lines.trim_end_matches('\r').replace('\r', "\n"));
+    }
+    replay_output(input)
+}
+
+/// Reduces command output to what a terminal would show in the end: like [`strip_ansi`], but lines
+/// redrawn with `\r` keep only their final text.
+pub fn replay_output(input: &str) -> String {
     if !input.contains(|c: char| c.is_control() && c != '\n') {
         return input.to_owned();
     }
@@ -132,8 +142,13 @@ mod tests {
             ("N\x08NA\x08A", "NA"),
             ("a\n\x08\x08b", "a\nb"),
         ] {
-            assert_eq!(strip_ansi(input), expected, "{input:?}");
+            assert_eq!(replay_output(input), expected, "{input:?}");
         }
+    }
+
+    #[test]
+    fn keeps_text_before_a_carriage_return_outside_command_output() {
+        assert_eq!(strip_ansi("rm -rf x \rls\r\n"), "rm -rf x \nls\n");
     }
 
     #[test]

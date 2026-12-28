@@ -705,3 +705,32 @@ async fn a_default_mode_can_be_given_by_name() {
     assert_eq!(h.app.current_model_id().as_deref(), Some("m2"));
     h.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_for_a_session_that_cannot_be_opened_is_not_sent_elsewhere() {
+    if !python_available() {
+        return;
+    }
+    let mut h = Harness::with(&repo_dir(), null_store(), mock_profile(&[]), |init| {
+        init.initial_prompt = Some("log".into());
+    });
+    h.app.connect(Some(SessionAction::Load {
+        session_id: "gone".into(),
+        cwd: repo_dir().to_string_lossy().into_owned(),
+    }));
+    h.pump("the replacement session", ready).await;
+    assert_eq!(
+        errors(&h.app),
+        ["Could not open the session: this agent cannot open earlier sessions"]
+    );
+    assert!(!h.app.busy && outline(&h.app).is_empty());
+    assert_eq!(h.app.composer.text(), "log");
+    submit(&mut h.app, "log");
+    h.pump("the turn", |a| !a.busy).await;
+    // The agent was never asked for what it does not support.
+    assert_eq!(
+        outline(&h.app)[1],
+        "agent:initialize,session/new,session/prompt"
+    );
+    h.shutdown().await;
+}

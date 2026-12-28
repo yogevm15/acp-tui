@@ -6,7 +6,7 @@ mod highlight;
 mod table;
 mod wrap;
 
-pub use ansi::strip_ansi;
+pub use ansi::{replay_output, strip_ansi};
 pub use diff::render_unified_diff;
 pub use highlight::highlight_code_block;
 pub use wrap::wrap_styled_spans;

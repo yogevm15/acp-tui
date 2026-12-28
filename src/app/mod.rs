@@ -165,7 +165,6 @@ pub struct App {
     pub add_dirs: Vec<String>,
     pub cli_mode: Option<String>,
     pub cli_model: Option<String>,
-    pub initial_prompt: Option<String>,
 
     pub client: Option<AcpClientHandle>,
     /// The agent that was started last, until it answered `initialize`.
@@ -264,6 +263,9 @@ pub struct App {
     /// Set while a request from the agent waits for a pause in the typing that it interrupted; see
     /// `show_next_interaction`.
     typing_guard: Option<Instant>,
+    /// When a permission dialog replaced the one before it, or a key was last ignored because of
+    /// that.
+    pub follow_up_at: Option<Instant>,
     pub pending_external: Option<ExternalTerminalCommand>,
     pub pending_osc52: Option<String>,
     pub spinner_frame: usize,
@@ -310,7 +312,6 @@ impl App {
             add_dirs: init.add_dirs,
             cli_mode: init.cli_mode,
             cli_model: init.cli_model,
-            initial_prompt: init.initial_prompt,
             client: None,
             starting_client: None,
             closing: JoinSet::new(),
@@ -359,7 +360,7 @@ impl App {
             pending_rewind_context: None,
             sent_rewind_context: None,
             pending_session_overrides: None,
-            queued: VecDeque::new(),
+            queued: init.initial_prompt.into_iter().map(Prompt::from).collect(),
             steering: Vec::new(),
             steering_unsupported: false,
             composer: Composer::new(history),
@@ -388,6 +389,7 @@ impl App {
             ctrl_d_delete_at: None,
             last_typed_at: None,
             typing_guard: None,
+            follow_up_at: None,
             pending_external: None,
             pending_osc52: None,
             spinner_frame: 0,
@@ -451,6 +453,7 @@ impl App {
         {
             self.toasts.pop();
         }
+        self.toasts.retain(|t| t.text != text);
         self.toasts.push(ToastMessage {
             text,
             is_error,

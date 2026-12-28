@@ -245,7 +245,7 @@ impl App {
             });
             return;
         }
-        if !caps.load_session && !caps.supports_resume_session() {
+        if !caps.can_open_sessions() {
             self.toast("This agent cannot load or resume sessions", true);
             return;
         }
