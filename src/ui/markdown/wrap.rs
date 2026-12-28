@@ -69,8 +69,11 @@ pub(super) fn wrap(
     for token in tokenize(&spans) {
         if cur_w + token.width > width {
             if token.blank {
-                // Spaces at a line break are dropped; the next word starts a new line.
-                cur_w = cur_w.max(width);
+                // Spaces at a line break are dropped; the next word starts a new line, unless
+                // there are only spaces before it.
+                if has_word {
+                    cur_w = cur_w.max(width);
+                }
                 dropped_space = true;
                 continue;
             }
@@ -193,6 +196,11 @@ mod tests {
             wrapped(vec![Span::raw("ab          ")], 6),
             ["ab"],
             "trailing spaces do not wrap"
+        );
+        assert_eq!(
+            wrapped(vec![Span::raw("          ab cd")], 6),
+            ["ab cd"],
+            "indentation that does not fit is dropped"
         );
     }
 
