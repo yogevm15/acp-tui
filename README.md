@@ -166,7 +166,7 @@ The content is embedded in the message if the agent supports that. Binary files,
 
 ### Queued Messages
 
-A message that you send while the agent works goes into the running turn if the agent supports steering. Otherwise it waits and is sent after the turn. If you interrupt the turn or it fails, the queued messages return to the input so that you can decide what to do with them.
+A message that you send while the agent works goes into the running turn if the agent supports steering. Otherwise it waits and is sent after the turn. If you interrupt the turn, it fails or a session cannot be opened, the queued messages return to the input so that you can decide what to do with them.
 
 ### Copying Text
 

@@ -769,6 +769,7 @@ impl App {
 
     pub(super) fn logout(&mut self) {
         let Some(client) = self.client.clone() else {
+            self.toast("Not connected to an agent", true);
             return;
         };
         if !self.caps().supports_logout() {
@@ -808,6 +809,7 @@ impl App {
             return;
         }
         let Some(client) = self.client.clone() else {
+            self.toast("Not connected to an agent", true);
             return;
         };
         self.toast(format!("Authenticating with {}…", method.name), false);
@@ -889,6 +891,20 @@ fn find_entry(entries: &[(String, String, Option<String>)], query: &str) -> Opti
 mod tests {
     use super::*;
     use crate::test_support::*;
+
+    #[test]
+    fn login_and_logout_need_a_connection() {
+        let mut app = test_app();
+        let init = serde_json::json!({ "authMethods": [{ "id": "key", "name": "API key" }] });
+        app.init = Some(serde_json::from_value(init).unwrap());
+        for command in ["/login", "/logout"] {
+            app.toasts.clear();
+            app.try_local_command(command);
+            app.handle_key(key(crossterm::event::KeyCode::Enter));
+            let toast = app.toasts.last().map(|t| t.text.as_str());
+            assert_eq!(toast, Some("Not connected to an agent"), "{command}");
+        }
+    }
 
     #[test]
     fn messages_return_to_the_input_if_no_session_can_be_started() {

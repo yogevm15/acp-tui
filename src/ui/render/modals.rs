@@ -962,11 +962,13 @@ fn draw_elicitation(f: &mut Frame, app: &App, e: &ElicitationModalState, area: R
     body.push(Line::raw(""));
 
     let mut focus = 0..0;
-    // Row and column of the input, or of the option in a multi-select, that has the focus.
+    // Row and column of the input, the option in a multi-select or the link that has the focus.
     let mut active_row = 0;
     let mut cursor_col = None;
     if e.is_url_mode {
+        active_row = body.len();
         body.extend(link_lines(e, iw, t));
+        focus = active_row..body.len();
     }
     for (i, field) in e.fields.iter().enumerate() {
         let focused = i == e.focused_field;
@@ -1008,7 +1010,7 @@ fn draw_elicitation(f: &mut Frame, app: &App, e: &ElicitationModalState, area: R
     let r = centered(area, w, dialog_height(body.len()));
     let inner = draw_request_block(f, modal_block(&title, hint, t), r);
 
-    // Show the whole focused field if it fits, and its active row in any case.
+    // Show the whole focused field or link if it fits, and its active row in any case.
     let shown = inner.height as usize;
     let scroll = focus
         .end
@@ -1283,6 +1285,18 @@ mod tests {
         type_text(&mut app, "END");
         let shown = text(&mut app, 80, 24);
         assert!(shown.contains("❯ field14") && shown.contains("xEND"));
+    }
+
+    #[test]
+    fn a_long_message_does_not_hide_the_link_that_enter_opens() {
+        let mut app = test_app();
+        let url = "https://example.com/login";
+        let request = json!({ "mode": "url", "message": "Log in\n".repeat(40), "url": url });
+        let _answer = request_input(&mut app, request);
+        for height in [12, 24] {
+            let shown = text(&mut app, 80, height);
+            assert!(shown.contains(url), "{shown}");
+        }
     }
 
     #[test]
