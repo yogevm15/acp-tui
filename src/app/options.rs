@@ -1,7 +1,8 @@
 //! Session modes, models and config options.
 
 use super::*;
-use futures::FutureExt;
+use futures::{FutureExt, TryFutureExt};
+use tokio::task::JoinHandle;
 
 /// Something the user can change about a session.
 #[derive(Debug, Clone, PartialEq)]
@@ -14,14 +15,15 @@ pub enum Setting {
     Model,
 }
 
-/// Outcome of a requested setting change.
-pub struct SettingChange {
+/// A requested change that the agent has not answered yet.
+pub(super) struct SettingChange {
     setting: Setting,
     value: Value,
+    /// What the agent uses if it refuses the change.
     previous: Option<Value>,
     save_pref: bool,
-    /// The config options after the change, if the agent sent them.
-    result: Result<Vec<SessionConfigOption>, RpcError>,
+    /// Delivers the answer. Taken by the next change, which has to wait for it.
+    task: Option<JoinHandle<()>>,
 }
 
 fn entry_label(entries: Vec<(String, String, Option<String>)>, id: &str) -> String {
@@ -152,10 +154,10 @@ impl App {
     /// Whether the agent answered every requested change.
     #[cfg(test)]
     pub fn settings_settled(&self) -> bool {
-        self.settings_in_flight == 0
+        self.settings_in_flight.is_empty()
     }
 
-    fn setting_value(&mut self, setting: &Setting) -> Option<Value> {
+    fn setting_value(&self, setting: &Setting) -> Option<Value> {
         match setting {
             Setting::Config(id) => self
                 .config_options
@@ -197,49 +199,59 @@ impl App {
             self.toast("No open session", true);
             return false;
         };
-        let previous = self.setting_value(&setting);
-        self.set_setting_value(&setting, value.clone());
-        self.settings_in_flight += 1;
-        let tx = self.session_sender();
-        let id = value.as_str().unwrap_or_default().to_string();
-        let mut change = SettingChange {
-            setting,
-            value,
-            previous,
-            save_pref,
-            result: Ok(Vec::new()),
+        let id = value.as_str().unwrap_or_default();
+        let response = match &setting {
+            Setting::Config(config_id) => client
+                .set_config_option(&sid, config_id, &value)
+                .map_ok(|r| r.config_options)
+                .boxed(),
+            Setting::Mode => client.set_mode(&sid, id).map_ok(|_| Vec::new()).boxed(),
+            Setting::Model => client
+                .set_model_legacy(&sid, id)
+                .map_ok(|_| Vec::new())
+                .boxed(),
         };
-        match &change.setting {
-            Setting::Config(config_id) => {
-                let response = client.set_config_option(&sid, config_id, &change.value);
-                tokio::spawn(async move {
-                    change.result = response.await.map(|r| r.config_options);
-                    tx.send(AppMsg::SettingChanged(change));
-                });
+        let tx = self.session_sender();
+        let earlier = self.settings_in_flight.back_mut().map(|c| &mut c.task);
+        let earlier = earlier.and_then(Option::take);
+        let task = tokio::spawn(async move {
+            let result = response.await;
+            // The last answer decides what is shown, so they must arrive in order.
+            if let Some(earlier) = earlier {
+                let _ = earlier.await;
             }
-            Setting::Mode | Setting::Model => {
-                let response = if matches!(change.setting, Setting::Mode) {
-                    client.set_mode(&sid, &id).left_future()
-                } else {
-                    client.set_model_legacy(&sid, &id).right_future()
-                };
-                tokio::spawn(async move {
-                    change.result = response.await.map(|_| Vec::new());
-                    tx.send(AppMsg::SettingChanged(change));
-                });
-            }
-        }
+            tx.send(AppMsg::SettingAnswered(result));
+        });
+        self.settings_in_flight.push_back(SettingChange {
+            previous: self.setting_value(&setting),
+            setting: setting.clone(),
+            value: value.clone(),
+            save_pref,
+            task: Some(task),
+        });
+        self.set_setting_value(&setting, value);
         true
     }
 
-    pub(super) fn on_setting_changed(&mut self, change: SettingChange) {
-        self.settings_in_flight = self.settings_in_flight.saturating_sub(1);
-        match change.result {
+    /// Handles the answer to the oldest change in flight: the config options after that change, if
+    /// the agent sent them.
+    pub(super) fn on_setting_answered(
+        &mut self,
+        result: Result<Vec<SessionConfigOption>, RpcError>,
+    ) {
+        let Some(change) = self.settings_in_flight.pop_front() else {
+            return;
+        };
+        match result {
             Ok(options) => {
-                // Each reply lists every option. While other changes are on their way, that list
-                // would briefly undo them on screen.
-                if !options.is_empty() && self.settings_in_flight == 0 {
+                if !options.is_empty() {
                     self.config_options = options;
+                    // The list does not have the changes that are still on their way.
+                    let waiting = std::mem::take(&mut self.settings_in_flight);
+                    for later in &waiting {
+                        self.set_setting_value(&later.setting, later.value.clone());
+                    }
+                    self.settings_in_flight = waiting;
                 }
                 if change.save_pref
                     && let Some(value) = change.value.as_str()
@@ -259,7 +271,10 @@ impl App {
                 }
             }
             Err(e) => {
-                if self.setting_value(&change.setting).as_ref() == Some(&change.value)
+                let mut later = self.settings_in_flight.iter_mut();
+                if let Some(next) = later.find(|c| c.setting == change.setting) {
+                    next.previous = change.previous;
+                } else if self.setting_value(&change.setting).as_ref() == Some(&change.value)
                     && let Some(previous) = change.previous
                 {
                     self.set_setting_value(&change.setting, previous);
@@ -338,5 +353,29 @@ impl App {
             .unwrap_or(0);
         let (id, _, _) = entries[idx].clone();
         self.apply_mode(&id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::test_support::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_change_without_a_session_is_not_reported_as_done() {
+        let mut app = test_app();
+        for (kind, value, arg) in [
+            ("select", json!("low"), "high"),
+            ("boolean", json!(false), "on"),
+        ] {
+            app.config_options = serde_json::from_value(json!([{
+                "id": "effort", "name": "Effort", "type": kind, "currentValue": value,
+                "category": "thought_level",
+                "options": [{ "value": "low", "name": "Low" }, { "value": "high", "name": "High" }]
+            }]))
+            .unwrap();
+            app.try_local_command(&format!("/thinking {arg}"));
+            assert_eq!(app.toasts.last().unwrap().text, "No open session");
+        }
     }
 }

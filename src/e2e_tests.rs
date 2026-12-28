@@ -523,16 +523,185 @@ async fn quitting_stops_agents_that_are_starting_or_were_just_replaced() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_fork_does_not_wait_for_a_setting_of_the_old_session() {
-    let Some(mut h) = connected(&["--fork", "--slow-mode"]).await else {
+async fn messages_sent_into_a_turn_are_not_lost_with_it() {
+    let Some(mut h) = connected(&["--steering"]).await else {
+        return;
+    };
+    // The agent answers after the interrupted turn, when it is too late to send the message.
+    submit(&mut h.app, "slow");
+    submit(&mut h.app, "burst 1");
+    h.app.handle_key(key(KeyCode::Esc));
+    h.pump("the refused message", |a| !a.busy && !a.composer.is_empty())
+        .await;
+    assert_eq!(h.app.composer.text(), "burst 1");
+    assert_eq!(outline(&h.app), ["user:slow", "agent:working"]);
+
+    // The answer does not arrive before the session or the connection is gone.
+    h.app.composer.clear();
+    submit(&mut h.app, "slow");
+    submit(&mut h.app, "burst 2");
+    h.app.handle_key(ctrl('n'));
+    assert_eq!(h.app.composer.text(), "burst 2");
+    h.pump("the new session", ready).await;
+    h.app.composer.clear();
+    submit(&mut h.app, "slow");
+    submit(&mut h.app, "burst 3");
+    h.app.client.clone().unwrap().shutdown().await;
+    h.pump("the disconnect", |a| {
+        a.status == ConnectionStatus::Disconnected
+    })
+    .await;
+    assert_eq!(h.app.queued, ["burst 3".into()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_setting_changed_right_before_a_fork_does_not_block_the_queue() {
+    let Some(mut h) = connected(&["--fork"]).await else {
         return;
     };
     h.app.apply_mode("plan");
     h.app.fork_session();
-    h.pump("the fork", |a| sid(a) == "s2" && !a.opening).await;
     submit(&mut h.app, "burst 1");
+    h.pump("the queued message", |a| {
+        !a.opening && !a.busy && a.queued.is_empty()
+    })
+    .await;
+    assert_eq!(sid(&h.app), "s2");
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_queued_for_a_failed_fork_returns_to_the_input() {
+    let Some(mut h) = connected(&["--fork", "--fork-fails"]).await else {
+        return;
+    };
+    h.app.fork_session();
+    submit(&mut h.app, "for the fork");
+    assert_eq!(h.app.queued.len(), 1);
+    h.pump("the fork to fail", |a| !a.opening).await;
+    assert!(h.app.queued.is_empty());
+    assert_eq!(h.app.composer.text(), "for the fork");
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn overlapping_setting_changes_end_with_what_the_agent_has() {
+    let Some(mut h) = connected(&["--reject-mode"]).await else {
+        return;
+    };
+    h.app.apply_mode("plan");
+    h.app.apply_mode("yolo");
+    assert_eq!(h.app.current_mode_id().as_deref(), Some("yolo"));
+    h.pump("the rejections", |a| a.settings_settled()).await;
+    assert_eq!(h.app.current_mode_id().as_deref(), Some("code"));
+
+    // The other model has one more option.
+    h.app.apply_model("m2");
+    h.app.apply_mode("plan");
+    h.pump("the answers", |a| a.settings_settled()).await;
+    assert_eq!(h.app.current_model_id().as_deref(), Some("m2"));
+    assert!(h.app.thinking_option().is_some());
+
+    // The answers can come in quick succession, but must be handled in order.
+    for _ in 0..50 {
+        h.app.apply_model("m1");
+        h.app.apply_model("m2");
+        h.pump("the answers", |a| a.settings_settled()).await;
+        assert_eq!(h.app.current_model_id().as_deref(), Some("m2"));
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_keep_their_order_while_a_setting_changes() {
+    if !python_available() {
+        return;
+    }
+    let mut h = Harness::with(
+        &repo_dir(),
+        null_store(),
+        mock_profile(&["--slow-mode"]),
+        |init| init.cli_mode = Some("plan".into()),
+    );
+    h.app.connect(Some(SessionAction::New));
+    submit(&mut h.app, "burst 1");
+    h.pump("the session", |a| a.session_id.is_some()).await;
     submit(&mut h.app, "burst 2");
-    h.pump("the queued message", |a| !a.busy && a.queued.is_empty())
+    h.pump("both turns", |a| !a.busy && outline(a).len() == 4)
         .await;
+    assert_eq!(
+        outline(&h.app),
+        ["user:burst 1", "agent:w0 ", "user:burst 2", "agent:w0 w1 "]
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn choosing_the_current_agent_keeps_the_session() {
+    let Some(mut h) = connected(&[]).await else {
+        return;
+    };
+    submit(&mut h.app, "burst 1");
+    h.pump("a turn", |a| !a.busy).await;
+    submit(&mut h.app, "/agent mock");
+    assert_eq!(h.app.status, ConnectionStatus::Connected);
+    assert_eq!(outline(&h.app), ["user:burst 1", "agent:w0 "]);
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_session_list_loads_while_a_session_opens() {
+    if !python_available() {
+        return;
+    }
+    let mut h = harness(&["--list", "--load"]);
+    h.app.connect(Some(SessionAction::New));
+    h.pump("the connection", |a| a.client.is_some()).await;
+    h.app.open_sessions_modal();
+    h.app.open_session(SessionAction::New);
+    h.pump(
+        "the list",
+        |a| matches!(&a.modal, Some(ActiveModal::Sessions(s)) if s.sessions.len() == 2),
+    )
+    .await;
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reconnect_keeps_the_title() {
+    if !python_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = AppStateStore::at(dir.path().to_path_buf());
+    let mut h = Harness::new(&repo_dir(), store, mock_profile(&["--load"]));
+    h.app.connect(Some(SessionAction::New));
+    h.pump("a session", ready).await;
+    let update = serde_json::json!({
+        "sessionId": "s1",
+        "update": { "sessionUpdate": "session_info_update", "title": "Named by the agent" }
+    });
+    h.app
+        .apply_session_update(serde_json::from_value(update).unwrap());
+    h.app.reconnect();
+    h.pump("the session", ready).await;
+    assert_eq!(h.app.session_title.as_deref(), Some("Named by the agent"));
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_default_mode_can_be_given_by_name() {
+    if !python_available() {
+        return;
+    }
+    let mut profile = mock_profile(&[]);
+    let options = &mut profile.default_config_options;
+    options.insert("mode".into(), "Plan".into());
+    options.insert("model".into(), "model two".into());
+    let mut h = Harness::new(&repo_dir(), null_store(), profile);
+    h.app.connect(Some(SessionAction::New));
+    h.pump("a session", ready).await;
+    assert_eq!(h.app.current_mode_id().as_deref(), Some("plan"));
+    assert_eq!(h.app.current_model_id().as_deref(), Some("m2"));
     h.shutdown().await;
 }

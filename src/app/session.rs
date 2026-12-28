@@ -27,6 +27,12 @@ pub enum SessionAction {
     ContinueLast,
 }
 
+impl SessionAction {
+    fn is_rewind(&self) -> bool {
+        matches!(self, Self::RewindFork { .. } | Self::RewindNew { .. })
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OpenedKind {
     #[default]
@@ -257,9 +263,16 @@ impl App {
         });
     }
 
+    /// Stops waiting for the answers to all requests that were made for the session so far.
+    fn begin_session_epoch(&mut self) {
+        self.session_epoch += 1;
+        self.settings_in_flight.clear();
+        self.requeue_undelivered();
+    }
+
     /// Shuts down the current agent process, if any, in the background.
     fn disconnect(&mut self) {
-        self.session_epoch += 1;
+        self.begin_session_epoch();
         for client in [self.client.take(), self.starting_client.take()]
             .into_iter()
             .flatten()
@@ -334,17 +347,24 @@ impl App {
 
     pub fn reconnect(&mut self) {
         let cwd = self.cwd.to_string_lossy().into_owned();
-        let action = match self.session_id.clone() {
-            Some(session_id) if self.caps().load_session => SessionAction::Load { session_id, cwd },
-            Some(session_id) if self.caps().supports_resume_session() => {
+        // The old session still has the turns that an unfinished rewind was about to remove.
+        let rewind = self.pending_action.take_if(|a| a.is_rewind());
+        let action = match (rewind, self.session_id.clone()) {
+            (Some(rewind), _) => rewind,
+            (None, Some(session_id)) if self.caps().load_session => {
+                SessionAction::Load { session_id, cwd }
+            }
+            (None, Some(session_id)) if self.caps().supports_resume_session() => {
                 SessionAction::Resume { session_id, cwd }
             }
-            Some(_) => SessionAction::New,
+            (None, Some(_)) => SessionAction::New,
             // An earlier attempt did not get as far as opening its session.
-            None => self.pending_action.take().unwrap_or(SessionAction::New),
+            (None, None) => self.pending_action.take().unwrap_or(SessionAction::New),
         };
-        let keep_timeline = matches!(action, SessionAction::Resume { .. });
+        let keep_timeline = matches!(action, SessionAction::Resume { .. }) || action.is_rewind();
+        let overrides = self.pending_session_overrides.take();
         self.reset_session_state(!keep_timeline);
+        self.pending_session_overrides = overrides;
         self.connect(Some(action));
     }
 
@@ -353,6 +373,10 @@ impl App {
             self.toast(format!("Unknown agent: {id}"), true);
             return;
         };
+        if p.id == self.profile.id {
+            self.toast(format!("{id} is already the current agent"), false);
+            return;
+        }
         self.reclaim_queued();
         self.reset_session_state(true);
         self.agent_commands.clear();
@@ -434,9 +458,7 @@ impl App {
             // could not be loaded, or the conversation that is being resumed.
             self.reset_session_state(self.session_id.is_some());
         }
-        self.session_epoch += 1;
-        // Answers for the old session are ignored from here on.
-        self.settings_in_flight = 0;
+        self.begin_session_epoch();
         self.opening = true;
         // Reconnect tries again if the connection ends before the session is open.
         self.pending_action = Some(action.clone());
@@ -497,6 +519,7 @@ impl App {
             } => self.open_session(SessionAction::RewindNew { fallback_context }),
             SessionAction::RewindNew { .. } => {
                 self.pending_session_overrides = None;
+                self.reclaim_queued();
                 self.error(format!(
                     "The conversation was rewound here, but the agent could not start over and \
                      still remembers the undone turns: {}",
@@ -513,11 +536,15 @@ impl App {
                 self.info("Starting a new session instead.");
                 self.open_session(SessionAction::New);
             }
-            SessionAction::New => self.error(format!(
-                "Could not start a session: {}",
-                error.user_message()
-            )),
+            SessionAction::New => {
+                self.reclaim_queued();
+                self.error(format!(
+                    "Could not start a session: {}",
+                    error.user_message()
+                ));
+            }
             SessionAction::Fork { .. } => {
+                self.reclaim_queued();
                 self.error(format!(
                     "Could not fork the session: {}",
                     error.user_message()
@@ -554,6 +581,13 @@ impl App {
         }
         if !opened.config_options.is_empty() {
             self.config_options = opened.config_options;
+        }
+
+        if self.session_title.is_none() && opened.kind != OpenedKind::New {
+            // The replay only has the first message, which is not always the title.
+            self.session_title = self
+                .store
+                .session_title(&self.profile.id, &opened.session_id);
         }
 
         // Updates that arrived before the response (history replay for `session/load`).
@@ -593,7 +627,8 @@ impl App {
                 self.pending_rewind_context = opened.fallback_context;
             }
         }
-        if opened.kind != OpenedKind::New {
+        // Sessions without a prompt are recorded when they get one.
+        if self.session_has_prompt {
             self.store.upsert_session_record(
                 &self.profile.id,
                 &opened.session_id,
@@ -677,13 +712,13 @@ impl App {
     /// Requests every setting that exists in this session and differs from its current value.
     fn restore_settings(&mut self, wanted: SessionOverrides) {
         if let Some(mode) = wanted.mode
-            && find_entry(&self.mode_entries(), &mode).is_some()
+            && let Some(mode) = find_entry(&self.mode_entries(), &mode)
             && self.current_mode_id().as_ref() != Some(&mode)
         {
             self.apply_mode_inner(&mode, false, false);
         }
         if let Some(model) = wanted.model
-            && find_entry(&self.model_entries(), &model).is_some()
+            && let Some(model) = find_entry(&self.model_entries(), &model)
             && self.current_model_id().as_ref() != Some(&model)
         {
             self.apply_model_inner(&model, false, false);
@@ -853,7 +888,19 @@ fn find_entry(entries: &[(String, String, Option<String>)], query: &str) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{Harness, mock_profile, null_store, python_available, repo_dir};
+    use crate::test_support::*;
+
+    #[test]
+    fn messages_return_to_the_input_if_no_session_can_be_started() {
+        let mut app = test_app();
+        app.status = ConnectionStatus::Connected;
+        app.opening = true;
+        app.submit_prompt("hello".into());
+        assert_eq!(app.queued.len(), 1);
+        app.on_session_open_failed(SessionAction::New, RpcError::internal_error("no"));
+        assert!(app.queued.is_empty());
+        assert_eq!(app.composer.text(), "hello");
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn startup_messages_stay_visible_when_the_session_opens() {

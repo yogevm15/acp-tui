@@ -20,7 +20,10 @@ impl App {
         let (query, position) = match self.modal.as_mut() {
             Some(ActiveModal::CommandPalette(p)) => (&mut p.query, &mut p.selected),
             Some(ActiveModal::Picker(p)) => (&mut p.query, &mut p.selected),
-            Some(ActiveModal::Sessions(s)) => (&mut s.query, &mut s.selected),
+            Some(ActiveModal::Sessions(s)) => {
+                s.confirm_delete = None;
+                (&mut s.query, &mut s.selected)
+            }
             Some(ActiveModal::Rewind(r)) => (&mut r.query, &mut r.selected),
             Some(ActiveModal::Logs(l)) => (&mut l.filter, &mut l.scroll),
             Some(ActiveModal::Elicitation(e)) => {

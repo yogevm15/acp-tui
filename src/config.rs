@@ -398,6 +398,8 @@ const HISTORY_FILE: &str = "history.json";
 const SESSIONS_FILE: &str = "sessions.json";
 const MAX_HISTORY: usize = 500;
 const MAX_SESSIONS: usize = 200;
+/// Title of session records without one.
+const UNTITLED: &str = "New Session";
 
 /// State files that all running instances share.
 ///
@@ -487,7 +489,7 @@ impl AppStateStore {
                 .position(|r| r.agent_id == agent_id && r.session_id == session_id)
                 .map(|i| records.remove(i));
             let title = if title.trim().is_empty() {
-                old.map_or_else(|| "New Session".to_string(), |r| r.title)
+                old.map_or_else(|| UNTITLED.to_string(), |r| r.title)
             } else {
                 title.to_string()
             };
@@ -504,6 +506,14 @@ impl AppStateStore {
             records.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
             records.truncate(MAX_SESSIONS);
         });
+    }
+
+    pub fn session_title(&self, agent_id: &str, session_id: &str) -> Option<String> {
+        self.load_session_records()
+            .into_iter()
+            .find(|r| r.agent_id == agent_id && r.session_id == session_id)
+            .map(|r| r.title)
+            .filter(|title| title != UNTITLED)
     }
 
     pub fn remove_session_record(&self, agent_id: &str, session_id: &str) {

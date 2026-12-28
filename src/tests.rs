@@ -259,7 +259,6 @@ pub(crate) fn draw_every_view_at_all_sizes(app: &mut App) {
     app.modal = None;
 }
 
-/// Drives the real `App` against `tests/fixtures/mock_agent.py`.
 #[test]
 fn mouse_click_expands_steps_and_live_thinking() {
     let mut app = test_app();

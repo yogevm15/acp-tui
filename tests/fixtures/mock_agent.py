@@ -8,6 +8,7 @@ Flags select capabilities and faults, prompts select what a turn does:
   --fork-fails                   answer `session/fork` with an error
   --reject-mode                  answer `session/set_mode` with an error
   --slow-mode                    answer `session/set_mode` after 200 ms
+  --steering                     accept `_session/steering`, but refuse it when a "slow" turn ends
   --exit-on-start                exit with a message on stderr before `initialize`
 
   "burst N"   N message chunks written together with the response
@@ -32,6 +33,8 @@ sessions = [0]
 cancelled = threading.Event()
 authenticated = threading.Event()
 log = []  # methods in the order they arrived
+steers = []  # ids of unanswered steering requests
+models = {}  # by session
 
 
 def send(*messages):
@@ -122,6 +125,8 @@ def run_prompt(rid, params):
         update(sid, chunk("working", mid=f"r{rid}"))
         cancelled.wait(10)
         send(result(rid, {"stopReason": "cancelled"}))
+        while steers:
+            send(result(steers.pop(0), {"outcome": "promptRequired"}))
     elif word == "fail":
         send(error(rid, -32603, "Internal error", {"details": "rate limited"}))
     elif word == "crash":
@@ -133,14 +138,23 @@ def run_prompt(rid, params):
         full_turn(rid, sid, text)
 
 
+def config_options(sid):
+    options = [{"id": "model", "name": "Model", "category": "model", "type": "select",
+                "currentValue": models.get(sid, "m1"), "options": [{"value": "m1", "name": "Model One"},
+                                                                   {"value": "m2", "name": "Model Two"}]}]
+    if models.get(sid) == "m2":
+        options.append({"id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
+                        "currentValue": "low", "options": [{"value": "low", "name": "Low"},
+                                                           {"value": "high", "name": "High"}]})
+    return options
+
+
 def setup_result(sid):
     return {
         "sessionId": sid,
         "modes": {"currentModeId": "code", "availableModes": [
             {"id": "code", "name": "Code"}, {"id": "plan", "name": "Plan"}, {"id": "yolo", "name": "Yolo"}]},
-        "configOptions": [{"id": "model", "name": "Model", "category": "model", "type": "select",
-                           "currentValue": "m1", "options": [{"value": "m1", "name": "Model One"},
-                                                             {"value": "m2", "name": "Model Two"}]}]}
+        "configOptions": config_options(sid)}
 
 
 if "--exit-on-start" in flags:
@@ -165,6 +179,7 @@ for line in sys.stdin:
             "protocolVersion": 1,
             "agentInfo": {"name": "mock", "title": "Mock Agent", "version": "1.0"},
             "agentCapabilities": caps,
+            "_meta": {"steering": {"supported": "--steering" in flags}},
             "authMethods": [{"id": "key", "name": "API key"}] if "--auth" in flags else []}))
     elif method == "authenticate":
         authenticated.set()
@@ -206,7 +221,11 @@ for line in sys.stdin:
         else:
             send(result(rid, {}))
     elif method == "session/set_config_option":
-        send(result(rid, {"configOptions": []}))
+        if params["configId"] == "model":
+            models[params["sessionId"]] = params["value"]
+        send(result(rid, {"configOptions": config_options(params["sessionId"])}))
+    elif method == "_session/steering" and "--steering" in flags:
+        steers.append(rid)
     elif method == "session/close":
         send(result(rid, {}))
     elif method == "session/cancel":

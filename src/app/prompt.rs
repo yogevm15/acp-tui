@@ -30,14 +30,23 @@ impl App {
             && !self.busy
             && !self.opening
             // A message must not overtake a mode or model change that was requested before it.
-            && self.settings_in_flight == 0;
+            && self.settings_in_flight.is_empty();
         if ready && let Some(next) = self.queued.pop_front() {
             self.send_prompt(next);
         }
     }
 
+    /// Queues messages again that were sent, but may not have reached the agent's conversation.
+    pub(super) fn requeue_undelivered(&mut self) {
+        let undelivered = self.auth_retry_prompt.take().into_iter();
+        for prompt in undelivered.chain(self.steering.drain(..)).rev() {
+            self.queued.push_front(prompt);
+        }
+    }
+
     /// Puts queued messages back into the input when they cannot be sent as planned.
     pub(super) fn reclaim_queued(&mut self) {
+        self.requeue_undelivered();
         if self.queued.is_empty() {
             return;
         }
@@ -62,6 +71,8 @@ impl App {
             Ok(r) => r.stop_reason == "cancelled",
             Err(_) => self.cancel_requested,
         };
+        // The agent may have finished before it noticed.
+        let interrupted = cancelled || self.cancel_requested;
         self.last_turn_cancelled = cancelled;
         self.last_turn_duration = turn_duration.filter(|_| cancelled || result.is_ok());
         let mut turn_usage: Option<Usage> = None;
@@ -69,6 +80,9 @@ impl App {
         match result {
             Ok(resp) => {
                 had_ok = true;
+                // After a login that the TUI did not see.
+                self.status = ConnectionStatus::Connected;
+                self.auth_retry_prompt = None;
                 if let Some(u) = resp.usage {
                     self.usage.cumulative_tokens += u.total_tokens;
                     self.usage.last_turn_usage = Some(u.clone());
@@ -141,7 +155,7 @@ impl App {
         if !had_ok {
             self.pending_rewind_context = context;
         }
-        if had_ok && !cancelled {
+        if had_ok && !interrupted {
             self.send_next_queued();
         } else if self.auth_retry_prompt.is_none() {
             // Whatever comes next should be the user's decision.
@@ -202,6 +216,8 @@ impl App {
             });
         }
         self.sent_prompt = Some(prompt);
+        // An action that waited for a login is given up by going on with this session.
+        self.pending_action = None;
         self.busy = true;
         self.cancel_requested = false;
         self.turn_started = Some(Instant::now());
@@ -240,6 +256,7 @@ impl App {
         let payload = self.resolve_prompt(&prompt);
         let tx = self.session_sender();
         let response = client.steer(&sid, &payload.blocks);
+        self.steering.push(prompt.clone());
         tokio::spawn(async move {
             tx.send(AppMsg::SteerResult {
                 prompt,
@@ -280,11 +297,15 @@ impl App {
         if self.try_local_command(prompt.text.trim()) {
             return;
         }
+        // Messages from before the session was open may still wait for its settings.
+        let behind_others = !self.queued.is_empty() && !self.settings_in_flight.is_empty();
         if self.opening || self.status == ConnectionStatus::Connecting {
             self.queued.push_back(prompt);
             self.toast("Queued — sends when the session is ready", false);
         } else if self.busy {
             self.steer_or_queue(prompt);
+        } else if behind_others {
+            self.queued.push_back(prompt);
         } else {
             self.send_prompt(prompt);
         }
@@ -351,11 +372,7 @@ impl App {
                     Some(o) if !args.is_empty() && o.is_boolean() => {
                         let on =
                             matches!(args.to_lowercase().as_str(), "true" | "on" | "yes" | "1");
-                        self.set_config_bool(o.id.clone(), on);
-                        self.toast(
-                            format!("{} → {}", o.name, if on { "on" } else { "off" }),
-                            false,
-                        );
+                        self.set_thinking(&o, on);
                     }
                     Some(o) if !args.is_empty() => {
                         let entries: Vec<(String, String, Option<String>)> = o
@@ -371,8 +388,9 @@ impl App {
                                     .find(|e| e.0 == v)
                                     .map(|e| e.1.clone())
                                     .unwrap_or(v.clone());
-                                self.set_config_select(o.id.clone(), v);
-                                self.toast(format!("{} → {label}", o.name), false);
+                                if self.set_config_select(o.id.clone(), v) {
+                                    self.toast(format!("{} → {label}", o.name), false);
+                                }
                             }
                             None => {
                                 self.open_thinking_picker();
@@ -455,5 +473,50 @@ mod tests {
         assert!(prompt.text.contains("@secret.txt"));
         let payload = build_prompt_blocks(prompt, dir.path(), &PromptCapabilities::default());
         assert_eq!(payload.attached_labels, ["🔗 a.txt"]);
+    }
+
+    fn reply(stop_reason: &str) -> Result<PromptResponse, RpcError> {
+        Ok(serde_json::from_value(serde_json::json!({ "stopReason": stop_reason })).unwrap())
+    }
+
+    #[test]
+    fn an_interruption_counts_even_if_the_turn_ended_by_itself() {
+        let mut app = test_app();
+        app.busy = true;
+        app.submit_prompt("next".into());
+        app.handle_key(key(KeyCode::Esc));
+        app.on_prompt_done(reply("end_turn"));
+        assert!(app.queued.is_empty());
+        assert_eq!(app.composer.text(), "next");
+    }
+
+    #[test]
+    fn a_reply_shows_that_the_login_is_no_longer_missing() {
+        let mut app = test_app();
+        app.status = ConnectionStatus::Connected;
+        app.sent_prompt = Some("first".into());
+        app.on_prompt_done(Err(RpcError {
+            code: -32000,
+            message: "Authentication required".into(),
+            data: None,
+        }));
+        assert_eq!(app.status, ConnectionStatus::AuthRequired);
+        assert_eq!(app.auth_retry_prompt, Some("first".into()));
+        // The user logged in elsewhere and sent the message again.
+        app.on_prompt_done(reply("end_turn"));
+        assert_eq!(app.status, ConnectionStatus::Connected);
+        assert!(app.auth_retry_prompt.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_message_that_waits_for_a_login_survives_a_reconnect() {
+        let mut app = test_app();
+        app.profile.command = "/nonexistent".into();
+        app.status = ConnectionStatus::AuthRequired;
+        app.session_id = Some("s".into());
+        app.auth_retry_prompt = Some("first".into());
+        app.queued.push_back("second".into());
+        app.reconnect();
+        assert_eq!(app.queued, ["first".into(), "second".into()]);
     }
 }

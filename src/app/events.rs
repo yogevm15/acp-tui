@@ -37,6 +37,11 @@ impl App {
                 attachments,
                 result,
             } => {
+                // Without an entry, the message is already back in the input.
+                let sent = self.steering.iter().position(|p| *p == prompt);
+                if let Some(pos) = sent {
+                    self.steering.remove(pos);
+                }
                 let injected = matches!(
                     &result,
                     Ok(v) if v.get("outcome").and_then(|o| o.as_str()) == Some("injected")
@@ -56,15 +61,26 @@ impl App {
                     {
                         self.steering_unsupported = true;
                     }
-                    if self.busy {
+                    if sent.is_some() {
                         self.queued.push_back(prompt);
-                        self.toast("Queued — sends after the current turn", false);
-                    } else {
-                        self.send_prompt(prompt);
+                        if self.busy {
+                            self.toast("Queued — sends after the current turn", false);
+                        }
+                        self.send_next_queued();
                     }
                 }
             }
-            AppMsg::SessionsListed(sessions) => {
+            AppMsg::SessionsListed {
+                instance,
+                sessions,
+                error,
+            } => {
+                if instance != self.connect_generation {
+                    return;
+                }
+                if let Some(e) = error {
+                    self.toast(format!("session/list failed: {}", e.user_message()), true);
+                }
                 if let Some(ActiveModal::Sessions(state)) = self.modal.as_mut() {
                     state.sessions = sessions;
                     state.loading = false;
@@ -82,7 +98,7 @@ impl App {
                 self.toast("Session deleted", false);
             }
             AppMsg::LinkOpened { url, result } => self.on_link_opened(&url, result),
-            AppMsg::SettingChanged(change) => self.on_setting_changed(change),
+            AppMsg::SettingAnswered(result) => self.on_setting_answered(result),
             AppMsg::AuthDone { instance, result } => {
                 if instance != self.connect_generation {
                     return;

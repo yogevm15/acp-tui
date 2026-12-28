@@ -124,14 +124,17 @@ impl App {
         };
         if opt.is_boolean() {
             let next = !opt.current_bool().unwrap_or(false);
-            self.set_config_bool(opt.id.clone(), next);
-            self.toast(
-                format!("{}: {}", opt.name, if next { "on" } else { "off" }),
-                false,
-            );
+            self.set_thinking(&opt, next);
             return;
         }
         self.open_config_select_picker(&opt);
+    }
+
+    pub(super) fn set_thinking(&mut self, opt: &SessionConfigOption, on: bool) {
+        if self.set_config_bool(opt.id.clone(), on) {
+            let value = if on { "on" } else { "off" };
+            self.toast(format!("{} → {value}", opt.name), false);
+        }
     }
 
     pub(super) fn open_config_select_picker(&mut self, opt: &SessionConfigOption) {
@@ -211,11 +214,13 @@ impl App {
                 loading: true,
                 confirm_delete: None,
             }));
-            let tx = self.session_sender();
+            let tx = self.msg_tx.clone();
+            let instance = self.connect_generation;
             let cwd = self.cwd.to_string_lossy().into_owned();
             tokio::spawn(async move {
                 let mut all = Vec::new();
                 let mut cursor: Option<String> = None;
+                let mut error = None;
                 for _ in 0..10 {
                     match client.list_sessions(Some(&cwd), cursor.as_deref()).await {
                         Ok(r) => {
@@ -226,16 +231,17 @@ impl App {
                             }
                         }
                         Err(e) => {
-                            tx.send(AppMsg::Error(format!(
-                                "session/list failed: {}",
-                                e.user_message()
-                            )));
+                            error = Some(e);
                             break;
                         }
                     }
                 }
                 all.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-                tx.send(AppMsg::SessionsListed(all));
+                let _ = tx.send(AppMsg::SessionsListed {
+                    instance,
+                    sessions: all,
+                    error,
+                });
             });
             return;
         }
@@ -510,11 +516,7 @@ impl App {
 
     pub(super) fn apply_picker(&mut self, kind: PickerKind, id: String, label: String) {
         match kind {
-            PickerKind::Agent => {
-                if id != self.profile.id {
-                    self.switch_agent(&id);
-                }
-            }
+            PickerKind::Agent => self.switch_agent(&id),
             PickerKind::Model => self.apply_model(&id),
             PickerKind::Mode => self.apply_mode(&id),
             PickerKind::ConfigSelect { config_id } => {
@@ -524,8 +526,9 @@ impl App {
                     .find(|o| o.id == config_id)
                     .map(|o| o.name.clone())
                     .unwrap_or_else(|| config_id.clone());
-                self.set_config_select(config_id, id);
-                self.toast(format!("{name} → {label}"), false);
+                if self.set_config_select(config_id, id) {
+                    self.toast(format!("{name} → {label}"), false);
+                }
             }
             PickerKind::Theme => self.set_theme(&id),
             PickerKind::AuthMethod => self.start_auth(&id),

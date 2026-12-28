@@ -582,4 +582,43 @@ mod tests {
         let extended = json!({ "_meta": { "jetbrains": { "air": { "fork": { "version": 1 } } } } });
         assert!(caps(extended).supports_fork_at_message());
     }
+
+    #[tokio::test]
+    async fn a_rewind_that_was_cut_off_is_repeated_after_reconnecting() {
+        let (mut app, _dir) = app_in_temp_dir();
+        app.profile.command = "/nonexistent".into();
+        say(&mut app, "one", false);
+        app.pending_action = Some(SessionAction::RewindNew {
+            fallback_context: Some("one".into()),
+        });
+        app.pending_session_overrides = Some(SessionOverrides::default());
+        app.on_disconnected("gone");
+        app.reconnect();
+        assert!(matches!(
+            &app.pending_action,
+            Some(SessionAction::RewindNew { fallback_context: Some(c) }) if c == "one"
+        ));
+        assert!(app.timeline.iter().any(starts_turn));
+        assert!(app.pending_session_overrides.is_some());
+    }
+
+    #[test]
+    fn an_empty_rewound_session_is_not_listed() {
+        let (mut app, _dir) = app_in_temp_dir();
+        let data = tempfile::tempdir().unwrap();
+        app.store = AppStateStore::at(data.path().to_path_buf());
+        app.on_session_opened(SessionOpened {
+            kind: session::OpenedKind::Rewound,
+            session_id: "s2".into(),
+            ..Default::default()
+        });
+        assert!(app.store.load_session_records().is_empty());
+        say(&mut app, "one", false);
+        app.on_session_opened(SessionOpened {
+            kind: session::OpenedKind::Rewound,
+            session_id: "s3".into(),
+            ..Default::default()
+        });
+        assert_eq!(app.store.load_session_records()[0].session_id, "s3");
+    }
 }

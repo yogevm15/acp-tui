@@ -119,8 +119,14 @@ pub enum AppMsg {
         url: String,
         result: Result<(), String>,
     },
-    SettingChanged(SettingChange),
-    SessionsListed(Vec<SessionInfo>),
+    /// The answer to the oldest setting change in flight.
+    SettingAnswered(Result<Vec<SessionConfigOption>, RpcError>),
+    SessionsListed {
+        instance: u64,
+        sessions: Vec<SessionInfo>,
+        /// Why the list is incomplete.
+        error: Option<RpcError>,
+    },
     SessionDeleted {
         agent_id: String,
         session_id: String,
@@ -173,7 +179,8 @@ pub struct App {
     session_epoch: u64,
     /// Connection for which skipped MCP servers were reported.
     mcp_notice_generation: u64,
-    settings_in_flight: usize,
+    /// Requested changes without an answer, oldest first.
+    settings_in_flight: VecDeque<SettingChange>,
 
     pub session_id: Option<String>,
     pub session_title: Option<String>,
@@ -221,6 +228,8 @@ pub struct App {
     sent_rewind_context: Option<String>,
     pub pending_session_overrides: Option<SessionOverrides>,
     pub queued: VecDeque<Prompt>,
+    /// Messages sent into the running turn that the agent has neither accepted nor refused yet.
+    steering: Vec<Prompt>,
     pub steering_unsupported: bool,
 
     pub composer: Composer,
@@ -310,7 +319,7 @@ impl App {
             connect_generation: 0,
             session_epoch: 0,
             mcp_notice_generation: 0,
-            settings_in_flight: 0,
+            settings_in_flight: VecDeque::new(),
             session_id: None,
             session_title: None,
             opening: false,
@@ -351,6 +360,7 @@ impl App {
             sent_rewind_context: None,
             pending_session_overrides: None,
             queued: VecDeque::new(),
+            steering: Vec::new(),
             steering_unsupported: false,
             composer: Composer::new(history),
             completion: None,
@@ -573,10 +583,8 @@ impl App {
         self.end_turn("cancelled");
         self.pending_rewind_context = None;
         self.sent_rewind_context = None;
-        self.auth_retry_prompt = None;
         self.sent_prompt = None;
         self.opening = false;
-        self.settings_in_flight = 0;
         self.pending_session_overrides = None;
         self.session_id = None;
         self.session_title = None;

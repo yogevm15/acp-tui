@@ -498,6 +498,24 @@ mod tests {
     }
 
     #[test]
+    fn pasting_a_query_withdraws_the_deletion() {
+        let mut app = test_app();
+        app.modal = Some(ActiveModal::Sessions(SessionPickerState {
+            query: String::new(),
+            sessions: vec![session("1", "pear"), session("2", "apple")],
+            selected: 0,
+            loading: false,
+            confirm_delete: None,
+        }));
+        app.handle_key(ctrl('d'));
+        assert!(sessions(&app).confirm_delete.is_some());
+        app.handle_paste("app".into());
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(sessions(&app).sessions.len(), 2);
+        assert_eq!(sessions(&app).query, "appy");
+    }
+
+    #[test]
     fn the_selection_stays_inside_a_filtered_list_after_a_deletion() {
         let mut s = SessionPickerState {
             query: "apple".into(),
