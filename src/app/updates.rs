@@ -176,7 +176,7 @@ impl App {
                 );
             }
             SessionUpdate::Plan(p) => {
-                update_plan_entries(&mut self.plan, p.entries);
+                self.plan = p.entries;
                 self.plan_markdown = None;
             }
             SessionUpdate::PlanUpdate(p) => match p.plan {
@@ -674,10 +674,11 @@ mod tests {
         ] {
             app.apply_session_update(SessionNotification {
                 session_id: "s".into(),
-                update: SessionUpdate::from_value(json!({
+                update: serde_json::from_value(json!({
                     "sessionUpdate": kind,
                     "content": { "type": "text", "text": text },
-                })),
+                }))
+                .unwrap(),
             });
         }
         assert_eq!(app.timeline.len(), 3);

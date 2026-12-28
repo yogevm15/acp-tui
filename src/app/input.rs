@@ -5,40 +5,43 @@ use super::*;
 impl App {
     pub fn handle_paste(&mut self, text: String) {
         self.dirty = true;
-        match self.modal.as_mut() {
-            None => {
-                self.composer.paste(&text);
+        if self.pastes_into_composer() {
+            self.composer.paste(&text);
+            if self.modal.is_none() {
+                self.last_typed_at = Some(Instant::now());
                 self.refresh_completion();
+            } else {
+                self.note_redirected_typing();
             }
-            Some(ActiveModal::CommandPalette {
-                query, selected, ..
-            }) => {
-                query.push_str(text.trim());
-                *selected = 0;
-            }
-            Some(ActiveModal::Picker(p)) => {
-                p.query.push_str(text.trim());
-                p.selected = 0;
-            }
-            Some(ActiveModal::Sessions(s)) => {
-                s.query.push_str(text.trim());
-                s.selected = 0;
-            }
-            Some(ActiveModal::Rewind(r)) => {
-                r.query.push_str(text.trim());
-                r.selected = 0;
-            }
+            return;
+        }
+        let line = single_line(&text);
+        let (query, position) = match self.modal.as_mut() {
+            Some(ActiveModal::CommandPalette(p)) => (&mut p.query, &mut p.selected),
+            Some(ActiveModal::Picker(p)) => (&mut p.query, &mut p.selected),
+            Some(ActiveModal::Sessions(s)) => (&mut s.query, &mut s.selected),
+            Some(ActiveModal::Rewind(r)) => (&mut r.query, &mut r.selected),
+            Some(ActiveModal::Logs(l)) => (&mut l.filter, &mut l.scroll),
             Some(ActiveModal::Elicitation(e)) => {
                 if let Some(f) = e.fields.get_mut(e.focused_field)
-                    && matches!(
-                        f.kind,
-                        ElicitationFieldKind::Text | ElicitationFieldKind::Number { .. }
-                    )
+                    && let ElicitationFieldKind::Input { text, .. } = &mut f.kind
                 {
-                    f.text_val.push_str(&text);
+                    text.push_str(&line);
                 }
+                return;
             }
-            _ => {}
+            _ => return,
+        };
+        query.push_str(line.trim());
+        *position = 0;
+        self.last_typed_at = Some(Instant::now());
+    }
+
+    fn pastes_into_composer(&self) -> bool {
+        match &self.modal {
+            None | Some(ActiveModal::Permission(_)) => true,
+            Some(ActiveModal::Elicitation(_)) => self.typing_guard_active(),
+            Some(_) => false,
         }
     }
 
@@ -47,11 +50,21 @@ impl App {
             return;
         }
         self.dirty = true;
+        let is_interaction = self.modal_is_interaction();
+        if is_typing(&key) && !is_interaction {
+            self.last_typed_at = Some(Instant::now());
+        }
         if self.modal.is_some() {
             self.handle_modal_key(key);
-            if self.modal.is_none() && matches!(self.selection, Some(SelectionState::Screen { .. }))
-            {
-                self.clear_selection();
+            if self.modal.is_none() {
+                if matches!(self.selection, Some(SelectionState::Screen { .. })) {
+                    self.clear_selection();
+                }
+                if !is_interaction {
+                    // A repeat of the key that closed this dialog must not answer a request.
+                    self.last_typed_at = Some(Instant::now());
+                }
+                self.show_next_interaction();
             }
             return;
         }
@@ -67,7 +80,7 @@ impl App {
                     self.completion = None;
                 } else if !self.composer.is_empty() {
                     self.composer.clear();
-                } else if self.busy {
+                } else if self.busy && !self.cancel_requested {
                     self.cancel_turn();
                 } else if self.quit_armed_at.is_some() {
                     self.should_quit = true;
@@ -77,11 +90,7 @@ impl App {
                 return;
             }
             KeyCode::Char('d') if ctrl => {
-                if self.composer.is_empty() {
-                    self.should_quit = true;
-                } else {
-                    self.composer.delete_forward();
-                }
+                self.delete_forward_or_quit();
                 return;
             }
             KeyCode::Esc => {
@@ -91,7 +100,9 @@ impl App {
                 } else if self.completion.is_some() {
                     self.completion = None;
                 } else if self.busy {
-                    self.cancel_turn();
+                    if !self.cancel_requested {
+                        self.cancel_turn();
+                    }
                 } else if self.scroll_from_bottom > 0 {
                     self.scroll_from_bottom = 0;
                 } else if !self.composer.is_empty() {
@@ -114,13 +125,7 @@ impl App {
                 return;
             }
             KeyCode::Char('p') if ctrl => {
-                self.completion = None;
-                let items = self.palette_items();
-                self.modal = Some(ActiveModal::CommandPalette {
-                    query: String::new(),
-                    items,
-                    selected: 0,
-                });
+                self.open_palette();
                 return;
             }
             KeyCode::Char('n') if ctrl => {
@@ -156,18 +161,15 @@ impl App {
                 return;
             }
             KeyCode::F(1) => {
-                self.modal = Some(ActiveModal::Help(HelpModalState { scroll: 0 }));
+                self.open_help();
                 return;
             }
             KeyCode::F(12) => {
-                self.modal = Some(ActiveModal::Logs(LogsModalState {
-                    scroll: 0,
-                    filter: String::new(),
-                }));
+                self.open_logs();
                 return;
             }
-            KeyCode::Char('?') if self.composer.is_empty() => {
-                self.modal = Some(ActiveModal::Help(HelpModalState { scroll: 0 }));
+            KeyCode::Char('?') if is_text_key(&key) && self.composer.is_empty() => {
+                self.open_help();
                 return;
             }
             KeyCode::PageUp => {
@@ -232,6 +234,20 @@ impl App {
         self.refresh_completion();
     }
 
+    /// Handles Ctrl+D. Holding it down to delete text must not quit once the input is empty, so
+    /// repeated presses count as one deletion.
+    fn delete_forward_or_quit(&mut self) {
+        let deleting = self
+            .ctrl_d_delete_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(500));
+        if self.composer.is_empty() && !deleting {
+            self.should_quit = true;
+        } else {
+            self.composer.delete_forward();
+            self.ctrl_d_delete_at = Some(Instant::now());
+        }
+    }
+
     pub(super) fn handle_composer_key(&mut self, key: KeyEvent) {
         let ctrl = is_ctrl(&key);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -242,6 +258,8 @@ impl App {
                     self.composer.insert_newline();
                 } else if !self.composer.try_backslash_newline() {
                     self.submit();
+                    // Sending the message ends the typing.
+                    self.last_typed_at = None;
                 }
             }
             KeyCode::Char('j') if ctrl => self.composer.insert_newline(),
@@ -275,7 +293,7 @@ impl App {
             }
             KeyCode::Down => self.composer.move_down_or_history(),
             KeyCode::Tab => {}
-            KeyCode::Char(c) if !ctrl && !alt => self.composer.insert_char(c),
+            KeyCode::Char(c) if is_text_key(&key) => self.composer.insert_char(c),
             _ => {}
         }
     }
@@ -283,4 +301,83 @@ impl App {
 
 pub(super) fn is_ctrl(key: &KeyEvent) -> bool {
     key.modifiers.contains(KeyModifiers::CONTROL)
+}
+
+/// Whether a `KeyCode::Char` stands for its character rather than for a shortcut such as Alt+B or
+/// Super+C.
+pub(super) fn is_text_key(key: &KeyEvent) -> bool {
+    let modifiers = key.modifiers.difference(KeyModifiers::SHIFT);
+    // On Windows, AltGr is reported as Ctrl+Alt.
+    modifiers.is_empty()
+        || (cfg!(windows) && modifiers == KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
+/// Whether a key edits the text of an input.
+pub(super) fn is_typing(key: &KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Char(_) => is_text_key(key),
+        KeyCode::Backspace | KeyCode::Delete => true,
+        KeyCode::Enter => key
+            .modifiers
+            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT),
+        _ => false,
+    }
+}
+
+/// Pasted text for an input that has one line. Terminals send newlines as `\r`.
+fn single_line(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .trim_matches(['\r', '\n'])
+        .replace(['\r', '\n'], " ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::*;
+
+    #[test]
+    fn shortcuts_are_not_typed() {
+        let mut app = test_app();
+        for modifiers in [KeyModifiers::SUPER, KeyModifiers::ALT, KeyModifiers::META] {
+            app.handle_key(KeyEvent::new(KeyCode::Char('x'), modifiers));
+        }
+        assert!(app.composer.is_empty());
+        app.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT));
+        assert_eq!(app.composer.text(), "X");
+    }
+
+    #[test]
+    fn holding_ctrl_d_to_delete_does_not_quit() {
+        let mut app = test_app();
+        app.composer.set_text("ab");
+        app.composer.move_home();
+        for _ in 0..5 {
+            app.handle_key(ctrl('d'));
+        }
+        assert!(app.composer.is_empty() && !app.should_quit);
+        app.ctrl_d_delete_at = Instant::now().checked_sub(Duration::from_secs(1));
+        app.handle_key(ctrl('d'));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn ctrl_c_quits_when_the_agent_ignores_the_interruption() {
+        let mut app = test_app();
+        app.busy = true;
+        app.handle_key(ctrl('c'));
+        assert!(app.cancel_requested);
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.toasts.len(), 1);
+        app.handle_key(ctrl('c'));
+        assert!(!app.should_quit);
+        app.handle_key(ctrl('c'));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn single_line_input_accepts_pasted_newlines() {
+        assert_eq!(single_line("token\r"), "token");
+        assert_eq!(single_line("a\r\nb\nc"), "a b c");
+    }
 }

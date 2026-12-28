@@ -34,6 +34,9 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const SIDEBAR_WIDTH: u16 = 38;
 
+/// The sidebar is hidden on terminals with fewer columns.
+pub const SIDEBAR_MIN_COLUMNS: u16 = 100;
+
 /// Ratatui widgets such as `Paragraph` and `Clear` panic when `area` reaches outside the frame,
 /// so every widget is drawn through these helpers.
 fn render<W: Widget>(f: &mut Frame, widget: W, area: Rect) {
@@ -56,6 +59,10 @@ fn render_stateful<W: StatefulWidget>(f: &mut Frame, widget: W, area: Rect, stat
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
+    let last_width = app.timeline_hit.activity_rect.width;
+    if last_width != 0 && last_width != area.width {
+        app.keep_timeline_position();
+    }
     app.timeline_hit.view_rect = Rect::default();
     app.timeline_hit.inner_rect = Rect::default();
     app.timeline_hit.sidebar_rect = None;
@@ -93,7 +100,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
     draw_header(f, app, rows[0]);
 
-    let show_sidebar = app.show_sidebar && area.width >= 100;
+    let show_sidebar = app.show_sidebar && area.width >= SIDEBAR_MIN_COLUMNS;
     let body = if show_sidebar {
         let cols = Layout::default()
             .direction(Direction::Horizontal)
@@ -247,8 +254,13 @@ fn draw_activity(f: &mut Frame, app: &App, area: Rect, sidebar_visible: bool) {
             format!("{}…", activity_verb(app)),
             Style::default().fg(t.primary).add_modifier(Modifier::BOLD),
         ));
+        let hint = if app.cancel_requested {
+            "interrupting (ctrl+c twice to quit)"
+        } else {
+            "esc to interrupt"
+        };
         spans.push(Span::styled(
-            format!("  {} · esc to interrupt", fmt_duration(elapsed)),
+            format!("  {} · {hint}", fmt_duration(elapsed)),
             Style::default().fg(t.text_dim),
         ));
     } else if app.status == ConnectionStatus::Connecting {

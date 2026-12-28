@@ -31,13 +31,13 @@ use crate::state::*;
 use crate::ui::composer::{
     Composer, build_prompt_blocks, fuzzy_score, rank_candidates, scan_workspace_files,
 };
+use crate::ui::render::SIDEBAR_MIN_COLUMNS;
 use crate::ui::theme::Theme;
 use base64::Engine;
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use input::is_ctrl;
-use interactions::edit_elicitation_field;
+use input::{is_ctrl, is_text_key, is_typing};
 use pickers::exact_match;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
@@ -111,6 +111,11 @@ pub enum AppMsg {
         text: String,
         attachments: Vec<String>,
         result: Result<Value, RpcError>,
+    },
+    /// Outcome of starting a browser for a URL elicitation.
+    LinkOpened {
+        url: String,
+        result: Result<(), String>,
     },
     SettingChanged(SettingChange),
     SessionsListed(Vec<SessionInfo>),
@@ -222,6 +227,13 @@ pub struct App {
     pub should_quit: bool,
     pub quit_armed_at: Option<Instant>,
     pub esc_armed_at: Option<Instant>,
+    /// Last Ctrl+D that deleted text or repeated such a deletion.
+    ctrl_d_delete_at: Option<Instant>,
+    /// Last time the user typed or used another dialog.
+    last_typed_at: Option<Instant>,
+    /// Set while a request from the agent waits for a pause in the typing that it interrupted; see
+    /// `show_next_interaction`.
+    typing_guard: Option<Instant>,
     pub pending_external: Option<ExternalTerminalCommand>,
     pub pending_osc52: Option<String>,
     pub spinner_frame: usize,
@@ -341,6 +353,9 @@ impl App {
             should_quit: false,
             quit_armed_at: None,
             esc_armed_at: None,
+            ctrl_d_delete_at: None,
+            last_typed_at: None,
+            typing_guard: None,
             pending_external: None,
             pending_osc52: None,
             spinner_frame: 0,
@@ -437,7 +452,7 @@ impl App {
             return *explicit;
         }
         match self.timeline.get(idx) {
-            Some(TimelineItem::AssistantThought { .. }) => self.show_thoughts || self.expand_tools,
+            Some(TimelineItem::AssistantThought { .. }) => self.show_thoughts,
             Some(
                 TimelineItem::ToolCall(_)
                 | TimelineItem::Compaction { .. }
@@ -465,6 +480,30 @@ impl App {
             });
         }
         self.dirty = true;
+    }
+
+    /// Keeps the text the user is reading in place when the height of other items changes.
+    pub fn keep_timeline_position(&mut self) {
+        if self.scroll_from_bottom == 0 || self.pending_timeline_anchor.is_some() {
+            return;
+        }
+        let TimelineHitMap {
+            spans,
+            visible_start,
+            ..
+        } = &self.timeline_hit;
+        let top = *visible_start;
+        let bottom = top + self.last_timeline_height;
+        let item = spans
+            .iter()
+            .find(|s| (top..bottom).contains(&s.start_line))
+            .or_else(|| spans.iter().find(|s| s.end_line > top));
+        self.pending_timeline_anchor = item.map(|s| TimelineScrollAnchor {
+            item_idx: s.item_idx,
+            expanding: false,
+            old_start: top,
+            old_item_start: s.start_line,
+        });
     }
 
     fn active_step_index(&self) -> Option<usize> {
@@ -573,6 +612,16 @@ impl App {
     }
 
     fn toggle_sidebar(&mut self) {
+        // The activity line is as wide as the terminal; it has no width before the first frame.
+        let columns = self.timeline_hit.activity_rect.width;
+        if (1..SIDEBAR_MIN_COLUMNS).contains(&columns) {
+            self.toast(
+                format!("The sidebar needs at least {SIDEBAR_MIN_COLUMNS} columns"),
+                true,
+            );
+            return;
+        }
+        self.keep_timeline_position();
         self.show_sidebar = !self.show_sidebar;
         if matches!(self.selection, Some(SelectionState::Screen { .. })) {
             self.clear_selection();
@@ -582,6 +631,7 @@ impl App {
     }
 
     fn toggle_thoughts(&mut self) {
+        self.keep_timeline_position();
         self.show_thoughts = !self.show_thoughts;
         for (item, exp) in self.timeline.iter().zip(self.item_expanded.iter_mut()) {
             if matches!(item, TimelineItem::AssistantThought { .. }) {
@@ -591,9 +641,18 @@ impl App {
         let show = self.show_thoughts;
         self.update_prefs(|p| p.show_thoughts = Some(show));
         self.render_epoch = self.render_epoch.wrapping_add(1);
+        self.toast(
+            if self.show_thoughts {
+                "Thinking expanded"
+            } else {
+                "Thinking collapsed"
+            },
+            false,
+        );
     }
 
     fn toggle_expand(&mut self) {
+        self.keep_timeline_position();
         self.expand_tools = !self.expand_tools;
         for (item, exp) in self.timeline.iter().zip(self.item_expanded.iter_mut()) {
             if matches!(
@@ -648,6 +707,10 @@ impl App {
             self.quit_armed_at = None;
             self.dirty = true;
         }
+        if self.typing_guard.is_some() && !self.typing_guard_active() {
+            self.typing_guard = None;
+            self.dirty = true;
+        }
     }
 
     pub fn scroll_up(&mut self, n: usize) {
@@ -683,4 +746,70 @@ fn title_from_prompt(text: &str) -> String {
         t.push('…');
     }
     t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::*;
+
+    #[test]
+    fn thoughts_and_tools_expand_independently() {
+        let mut app = test_app();
+        let thought = app.push_item(TimelineItem::AssistantThought {
+            id: None,
+            text: "Hm.\nMore".into(),
+        });
+        app.handle_key(ctrl('o'));
+        assert!(!app.is_item_expanded(thought));
+        app.handle_key(ctrl('t'));
+        assert!(app.is_item_expanded(thought));
+        app.handle_key(ctrl('t'));
+        assert!(!app.is_item_expanded(thought));
+        assert_eq!(app.toasts.last().unwrap().text, "Thinking collapsed");
+    }
+
+    #[test]
+    fn a_hidden_sidebar_keeps_its_setting() {
+        let mut app = test_app();
+        app.handle_key(ctrl('b'));
+        assert!(!app.show_sidebar);
+        screen(&mut app, 80, 24);
+        app.handle_key(ctrl('b'));
+        assert!(!app.show_sidebar);
+        assert!(app.toasts.last().unwrap().is_error);
+        screen(&mut app, 120, 24);
+        app.handle_key(ctrl('b'));
+        assert!(app.show_sidebar);
+    }
+
+    #[test]
+    fn the_reading_position_survives_bulk_toggles_and_resizing() {
+        let mut app = test_app();
+        app.show_sidebar = false;
+        for i in 0..30 {
+            app.push_item(TimelineItem::AssistantThought {
+                id: None,
+                text: "a longer line of thinking that wraps on narrow terminals\n".repeat(4),
+            });
+            app.push_item(TimelineItem::AssistantMessage {
+                id: None,
+                text: format!("ANSWER{i:02}"),
+                timestamp: chrono::Local::now(),
+            });
+        }
+        screen(&mut app, 120, 24);
+        app.scroll_up(40);
+        let first_answer = |rows: Vec<String>| {
+            rows.iter()
+                .find_map(|r| Some(r[r.find("ANSWER")?..][..8].to_string()))
+                .expect("an answer")
+        };
+        let before = first_answer(screen(&mut app, 120, 24));
+        app.handle_key(ctrl('t'));
+        assert_eq!(first_answer(screen(&mut app, 120, 24)), before);
+        assert_eq!(first_answer(screen(&mut app, 40, 24)), before);
+        app.handle_key(ctrl('t'));
+        assert_eq!(first_answer(screen(&mut app, 40, 24)), before);
+    }
 }

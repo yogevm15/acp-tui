@@ -280,6 +280,9 @@ impl App {
                 self.dirty = true;
                 match self.modal.as_mut() {
                     Some(ActiveModal::Logs(l)) => l.scroll = l.scroll.saturating_add(3),
+                    Some(ActiveModal::Permission(p)) => {
+                        p.diff_scroll = p.diff_scroll.saturating_sub(3)
+                    }
                     Some(ActiveModal::Help(h)) => h.scroll = h.scroll.saturating_sub(3),
                     None => self.scroll_up(3),
                     _ => {}
@@ -289,6 +292,9 @@ impl App {
                 self.dirty = true;
                 match self.modal.as_mut() {
                     Some(ActiveModal::Logs(l)) => l.scroll = l.scroll.saturating_sub(3),
+                    Some(ActiveModal::Permission(p)) => {
+                        p.diff_scroll = p.diff_scroll.saturating_add(3)
+                    }
                     Some(ActiveModal::Help(h)) => h.scroll = h.scroll.saturating_add(3),
                     None => self.scroll_down(3),
                     _ => {}

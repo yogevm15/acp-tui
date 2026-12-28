@@ -161,10 +161,10 @@ Type `@` to fuzzy-search workspace files (respecting `.gitignore`):
 
 | Shortcut | Action |
 | --- | --- |
-| `Esc` | Interrupt running turn (`Esc Esc` clears composer input) |
+| `Esc` | Interrupt running turn, or jump to the latest message (`Esc Esc` clears composer input) |
 | `Shift+Tab` | Cycle session mode |
 | `Ctrl+P` | Open command palette |
-| `Ctrl+S` | Browse and resume sessions (`Ctrl+D` inside modal deletes) |
+| `Ctrl+S` | Browse and resume sessions (`Ctrl+D`, then `y`, deletes the selected one) |
 | `Ctrl+N` | Start a new session |
 | `Ctrl+L` | Select model |
 | `Ctrl+G` | Switch ACP agent |
@@ -184,9 +184,12 @@ Type `@` to fuzzy-search workspace files (respecting `.gitignore`):
 | Shortcut | Action |
 | --- | --- |
 | `1`–`9` or `Enter` | Select option |
-| `y` / `a` / `n` | Allow once / allow always / reject once |
+| `y` / `a` / `n` | Allow once / allow always / reject |
 | `Esc` | Reject once |
-| `PgUp` / `PgDn` | Scroll diff / command details |
+| `Ctrl+C` | Interrupt the turn |
+| `PgUp` / `PgDn` · mouse wheel | Scroll diff / command details |
+
+If the modal appears while you are typing, your keys keep going to the composer until you pause.
 
 ## Development
 

@@ -232,7 +232,6 @@ impl Composer {
     }
 
     /// Replaces the input so that undo brings the draft back, pasted text included.
-    #[allow(dead_code)]
     pub fn replace_text(&mut self, text: &str) {
         self.push_undo();
         self.set_text(text);

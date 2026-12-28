@@ -77,12 +77,11 @@ impl App {
             } => {
                 self.store.remove_session_record(&agent_id, &session_id);
                 if let Some(ActiveModal::Sessions(state)) = self.modal.as_mut() {
-                    state.sessions.retain(|s| s.session_id != session_id);
-                    let len = state.filtered_indices().len();
-                    state.selected = state.selected.min(len.saturating_sub(1));
+                    state.remove(&session_id);
                 }
                 self.toast("Session deleted", false);
             }
+            AppMsg::LinkOpened { url, result } => self.on_link_opened(&url, result),
             AppMsg::SettingChanged(change) => self.on_setting_changed(change),
             AppMsg::AuthDone { instance, result } => {
                 if instance != self.connect_generation {
@@ -167,7 +166,7 @@ impl App {
             }
             AcpEvent::TerminalUpdated(snap) => {
                 let id = snap.terminal_id.clone();
-                update_terminal_map(&mut self.terminals, snap);
+                self.terminals.insert(id.clone(), snap);
                 if let Some(&idx) = self.terminal_owner.get(&id) {
                     self.touch(idx);
                 }

@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// Longest part of an old prompt that the history picker shows.
+const HISTORY_LABEL_CHARS: usize = 300;
+
 impl App {
     pub fn open_history_picker(&mut self) {
         let mut seen = std::collections::HashSet::new();
@@ -10,11 +13,15 @@ impl App {
             .history()
             .iter()
             .rev()
-            .filter(|h| seen.insert((*h).clone()))
+            .filter(|h| seen.insert(h.as_str()))
             .take(300)
             .map(|h| PickerEntry {
                 id: h.clone(),
-                label: h.replace('\n', " ⏎ "),
+                label: h
+                    .chars()
+                    .take(HISTORY_LABEL_CHARS)
+                    .collect::<String>()
+                    .replace('\n', " ⏎ "),
                 description: String::new(),
                 badge: None,
                 current: false,
@@ -24,19 +31,23 @@ impl App {
             self.toast("No prompt history yet", false);
             return;
         }
-        let query = self.composer.text();
-        self.modal = Some(ActiveModal::Picker(PickerModalState {
-            title: "Search prompt history".to_string(),
-            kind: PickerKind::History,
-            query: if query.contains('\n') {
-                String::new()
-            } else {
-                query
-            },
-            items,
-            selected: 0,
-        }));
+        self.open_picker("Search prompt history", PickerKind::History, items);
+        let draft = self.composer.text();
+        if !draft.contains('\n') {
+            self.prefill_picker(&draft);
+        }
         self.completion = None;
+    }
+
+    /// Opens a picker with the current entry selected.
+    fn open_picker(&mut self, title: &str, kind: PickerKind, items: Vec<PickerEntry>) {
+        self.modal = Some(ActiveModal::Picker(PickerModalState {
+            title: title.to_string(),
+            kind,
+            query: String::new(),
+            selected: items.iter().position(|i| i.current).unwrap_or(0),
+            items,
+        }));
     }
 
     pub(super) fn prefill_picker(&mut self, query: &str) {
@@ -60,14 +71,7 @@ impl App {
                 current: p.id == self.profile.id,
             })
             .collect::<Vec<_>>();
-        let selected = items.iter().position(|i| i.current).unwrap_or(0);
-        self.modal = Some(ActiveModal::Picker(PickerModalState {
-            title: "Switch agent".to_string(),
-            kind: PickerKind::Agent,
-            query: String::new(),
-            items,
-            selected,
-        }));
+        self.open_picker("Switch agent", PickerKind::Agent, items);
     }
 
     pub fn open_model_picker(&mut self) {
@@ -87,14 +91,7 @@ impl App {
             self.toast("This agent does not expose models", true);
             return;
         }
-        let selected = items.iter().position(|i| i.current).unwrap_or(0);
-        self.modal = Some(ActiveModal::Picker(PickerModalState {
-            title: "Select model".to_string(),
-            kind: PickerKind::Model,
-            query: String::new(),
-            items,
-            selected,
-        }));
+        self.open_picker("Select model", PickerKind::Model, items);
     }
 
     pub fn open_mode_picker(&mut self) {
@@ -114,14 +111,7 @@ impl App {
             self.toast("This agent does not expose modes", true);
             return;
         }
-        let selected = items.iter().position(|i| i.current).unwrap_or(0);
-        self.modal = Some(ActiveModal::Picker(PickerModalState {
-            title: "Select mode".to_string(),
-            kind: PickerKind::Mode,
-            query: String::new(),
-            items,
-            selected,
-        }));
+        self.open_picker("Select mode", PickerKind::Mode, items);
     }
 
     pub fn open_thinking_picker(&mut self) {
@@ -158,16 +148,10 @@ impl App {
                 badge: o.group_name,
             })
             .collect();
-        let selected = items.iter().position(|i| i.current).unwrap_or(0);
-        self.modal = Some(ActiveModal::Picker(PickerModalState {
-            title: opt.name.clone(),
-            kind: PickerKind::ConfigSelect {
-                config_id: opt.id.clone(),
-            },
-            query: String::new(),
-            items,
-            selected,
-        }));
+        let kind = PickerKind::ConfigSelect {
+            config_id: opt.id.clone(),
+        };
+        self.open_picker(&opt.name, kind, items);
     }
 
     pub fn open_theme_picker(&mut self) {
@@ -181,14 +165,7 @@ impl App {
                 badge: None,
             })
             .collect::<Vec<_>>();
-        let selected = items.iter().position(|i| i.current).unwrap_or(0);
-        self.modal = Some(ActiveModal::Picker(PickerModalState {
-            title: "Select theme".to_string(),
-            kind: PickerKind::Theme,
-            query: String::new(),
-            items,
-            selected,
-        }));
+        self.open_picker("Select theme", PickerKind::Theme, items);
     }
 
     pub fn open_auth_picker(&mut self) {
@@ -211,13 +188,7 @@ impl App {
                 current: false,
             })
             .collect();
-        self.modal = Some(ActiveModal::Picker(PickerModalState {
-            title: "Authenticate".to_string(),
-            kind: PickerKind::AuthMethod,
-            query: String::new(),
-            items,
-            selected: 0,
-        }));
+        self.open_picker("Authenticate", PickerKind::AuthMethod, items);
     }
 
     pub fn open_config_modal(&mut self) {
@@ -238,6 +209,7 @@ impl App {
                 sessions: Vec::new(),
                 selected: 0,
                 loading: true,
+                confirm_delete: None,
             }));
             let tx = self.session_sender();
             let cwd = self.cwd.to_string_lossy().into_owned();
@@ -288,13 +260,13 @@ impl App {
             sessions,
             selected: 0,
             loading: false,
+            confirm_delete: None,
         }));
     }
 
     pub fn palette_items(&self) -> Vec<PaletteItem> {
         let mut items = vec![
             pal(
-                "new",
                 "New session",
                 "Start a fresh conversation",
                 Some("Ctrl+N"),
@@ -302,7 +274,6 @@ impl App {
                 PaletteAction::NewSession,
             ),
             pal(
-                "sessions",
                 "Sessions",
                 "Browse and resume earlier sessions",
                 Some("Ctrl+S"),
@@ -310,7 +281,6 @@ impl App {
                 PaletteAction::OpenSessions,
             ),
             pal(
-                "fork",
                 "Fork session",
                 "Branch the current conversation",
                 None,
@@ -318,7 +288,6 @@ impl App {
                 PaletteAction::ForkSession,
             ),
             pal(
-                "undo",
                 "Undo last turn",
                 "Revert last turn and edit its prompt",
                 None,
@@ -326,7 +295,6 @@ impl App {
                 PaletteAction::UndoTurn,
             ),
             pal(
-                "rewind",
                 "Rewind conversation",
                 "Jump back to an earlier prompt to edit it",
                 None,
@@ -334,7 +302,6 @@ impl App {
                 PaletteAction::OpenRewind,
             ),
             pal(
-                "agent",
                 "Switch agent",
                 "Choose another ACP agent",
                 Some("Ctrl+G"),
@@ -342,7 +309,6 @@ impl App {
                 PaletteAction::OpenAgents,
             ),
             pal(
-                "model",
                 "Select model",
                 "Change the model",
                 Some("Ctrl+L"),
@@ -350,7 +316,6 @@ impl App {
                 PaletteAction::OpenModels,
             ),
             pal(
-                "mode",
                 "Select mode",
                 "Change the session mode",
                 Some("Shift+Tab"),
@@ -358,7 +323,6 @@ impl App {
                 PaletteAction::OpenModes,
             ),
             pal(
-                "thinking",
                 "Thinking level",
                 "Change the reasoning effort",
                 None,
@@ -366,7 +330,6 @@ impl App {
                 PaletteAction::OpenThinking,
             ),
             pal(
-                "config",
                 "Session config",
                 "All agent config options",
                 None,
@@ -374,7 +337,6 @@ impl App {
                 PaletteAction::OpenConfig,
             ),
             pal(
-                "yolo",
                 "Toggle auto-approve",
                 "Grant tool permissions automatically",
                 None,
@@ -382,7 +344,6 @@ impl App {
                 PaletteAction::ToggleAutoApprove,
             ),
             pal(
-                "login",
                 "Login",
                 "Authenticate with the agent",
                 None,
@@ -390,7 +351,6 @@ impl App {
                 PaletteAction::Login,
             ),
             pal(
-                "logout",
                 "Logout",
                 "Sign out of the agent",
                 None,
@@ -398,7 +358,6 @@ impl App {
                 PaletteAction::Logout,
             ),
             pal(
-                "reconnect",
                 "Reconnect",
                 "Restart the agent process",
                 None,
@@ -406,7 +365,6 @@ impl App {
                 PaletteAction::Reconnect,
             ),
             pal(
-                "theme",
                 "Theme",
                 "Change the color theme",
                 None,
@@ -414,7 +372,6 @@ impl App {
                 PaletteAction::OpenThemes,
             ),
             pal(
-                "sidebar",
                 "Toggle sidebar",
                 "Show or hide the session sidebar",
                 Some("Ctrl+B"),
@@ -422,7 +379,6 @@ impl App {
                 PaletteAction::ToggleSidebar,
             ),
             pal(
-                "thoughts",
                 "Toggle thinking",
                 "Expand or collapse finished thoughts",
                 Some("Ctrl+T"),
@@ -430,7 +386,6 @@ impl App {
                 PaletteAction::ToggleThoughts,
             ),
             pal(
-                "expand",
                 "Toggle tool details",
                 "Expand or collapse tool outputs",
                 Some("Ctrl+O"),
@@ -438,7 +393,6 @@ impl App {
                 PaletteAction::ToggleExpandTools,
             ),
             pal(
-                "logs",
                 "Protocol log",
                 "Show raw ACP traffic",
                 Some("F12"),
@@ -446,7 +400,6 @@ impl App {
                 PaletteAction::OpenLogs,
             ),
             pal(
-                "copy",
                 "Copy last reply",
                 "Copy to clipboard (OSC 52)",
                 None,
@@ -454,7 +407,6 @@ impl App {
                 PaletteAction::CopyLastReply,
             ),
             pal(
-                "export",
                 "Export Markdown",
                 "Write the conversation to a file",
                 None,
@@ -462,7 +414,6 @@ impl App {
                 PaletteAction::ExportMarkdown,
             ),
             pal(
-                "clear",
                 "Clear timeline",
                 "Clear the visible messages",
                 None,
@@ -470,7 +421,6 @@ impl App {
                 PaletteAction::ClearTimeline,
             ),
             pal(
-                "help",
                 "Keyboard shortcuts",
                 "Show all keybindings",
                 Some("F1"),
@@ -478,7 +428,6 @@ impl App {
                 PaletteAction::OpenHelp,
             ),
             pal(
-                "quit",
                 "Quit",
                 "Exit ACP TUI",
                 Some("Ctrl+D"),
@@ -498,12 +447,24 @@ impl App {
         items
     }
 
-    pub fn filtered_palette(query: &str, items: &[PaletteItem]) -> Vec<usize> {
-        let keys: Vec<String> = items
-            .iter()
-            .map(|it| format!("{} {}", it.title, it.subtitle))
-            .collect();
-        rank_candidates(query, &keys)
+    pub(super) fn open_palette(&mut self) {
+        self.modal = Some(ActiveModal::CommandPalette(PaletteModalState {
+            query: String::new(),
+            items: self.palette_items(),
+            selected: 0,
+        }));
+        self.completion = None;
+    }
+
+    pub(super) fn open_help(&mut self) {
+        self.modal = Some(ActiveModal::Help(HelpModalState { scroll: 0 }));
+    }
+
+    pub(super) fn open_logs(&mut self) {
+        self.modal = Some(ActiveModal::Logs(LogsModalState {
+            scroll: 0,
+            filter: String::new(),
+        }));
     }
 
     pub(super) fn run_palette_action(&mut self, action: PaletteAction) {
@@ -519,15 +480,8 @@ impl App {
             PaletteAction::OpenThinking => self.open_thinking_picker(),
             PaletteAction::OpenConfig => self.open_config_modal(),
             PaletteAction::OpenThemes => self.open_theme_picker(),
-            PaletteAction::OpenLogs => {
-                self.modal = Some(ActiveModal::Logs(LogsModalState {
-                    scroll: 0,
-                    filter: String::new(),
-                }))
-            }
-            PaletteAction::OpenHelp => {
-                self.modal = Some(ActiveModal::Help(HelpModalState { scroll: 0 }))
-            }
+            PaletteAction::OpenLogs => self.open_logs(),
+            PaletteAction::OpenHelp => self.open_help(),
             PaletteAction::ToggleSidebar => self.toggle_sidebar(),
             PaletteAction::ToggleThoughts => self.toggle_thoughts(),
             PaletteAction::ToggleExpandTools => self.toggle_expand(),
@@ -546,10 +500,9 @@ impl App {
                     .find(|c| c.name == name)
                     .is_some_and(|c| c.hint.is_some());
                 if has_hint {
-                    self.composer.set_text(&format!("/{name} "));
+                    self.composer.replace_text(&format!("/{name} "));
                 } else {
-                    self.composer.set_text(&format!("/{name}"));
-                    self.submit();
+                    self.submit_text(format!("/{name}"));
                 }
             }
         }
@@ -577,22 +530,20 @@ impl App {
             PickerKind::Theme => self.set_theme(&id),
             PickerKind::AuthMethod => self.start_auth(&id),
             PickerKind::History => {
-                self.composer.set_text(&id);
+                self.composer.replace_text(&id);
                 self.refresh_completion();
             }
         }
     }
 }
 
-pub(super) fn pal(
-    id: &str,
+fn pal(
     title: &str,
     subtitle: &str,
     shortcut: Option<&str>,
     category: &str,
     action: PaletteAction,
 ) -> PaletteItem {
-    let _ = id;
     PaletteItem {
         title: title.to_string(),
         subtitle: subtitle.to_string(),
@@ -624,5 +575,59 @@ pub(super) fn exact_match(
     match (hits.next(), hits.next()) {
         (Some((id, _, _)), None) => Some(id.clone()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::*;
+
+    #[test]
+    fn history_search_keeps_the_newest_first() {
+        let mut app = test_app();
+        for prompt in ["fix a", "other", "please fix\nthe login"] {
+            app.composer.record_history(prompt);
+        }
+        app.composer.set_text("draft");
+        app.handle_key(ctrl('r'));
+        app.handle_key(ctrl('u'));
+        type_text(&mut app, "FIX");
+        let Some(ActiveModal::Picker(p)) = &app.modal else {
+            panic!("no picker");
+        };
+        let found: Vec<&str> = p
+            .filtered_indices()
+            .into_iter()
+            .map(|i| p.items[i].label.as_str())
+            .collect();
+        assert_eq!(found, ["please fix ⏎ the login", "fix a"]);
+
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.composer.text(), "please fix\nthe login");
+        app.handle_key(ctrl('z'));
+        assert_eq!(app.composer.text(), "draft");
+    }
+
+    #[test]
+    fn agent_commands_from_the_palette_keep_the_draft() {
+        let mut app = test_app();
+        for (name, hint) in [("compact", None), ("review", Some("branch".to_string()))] {
+            app.agent_commands.push(SlashCommandDef {
+                name: name.into(),
+                description: String::new(),
+                hint,
+                is_builtin_ui: false,
+            });
+        }
+        app.composer.set_text("draft");
+        app.run_palette_action(PaletteAction::SlashPrompt("compact".into()));
+        assert_eq!(app.queued, ["/compact"]);
+        assert_eq!(app.composer.text(), "draft");
+
+        app.run_palette_action(PaletteAction::SlashPrompt("review".into()));
+        assert_eq!(app.composer.text(), "/review ");
+        app.handle_key(ctrl('z'));
+        assert_eq!(app.composer.text(), "draft");
     }
 }

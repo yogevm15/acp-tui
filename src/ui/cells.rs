@@ -16,6 +16,23 @@ pub fn width(s: &str) -> usize {
     graphemes(s).map(|(_, _, w)| w).sum()
 }
 
+/// Splits a line into rows of at most `max` cells. There is always at least one row.
+pub fn split(s: &str, max: usize) -> Vec<String> {
+    let mut rows = vec![String::new()];
+    let mut used = 0;
+    for (_, cluster, w) in graphemes(s) {
+        if used > 0 && used + w > max {
+            rows.push(String::new());
+            used = 0;
+        }
+        if let Some(row) = rows.last_mut() {
+            row.push_str(cluster);
+        }
+        used += w;
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

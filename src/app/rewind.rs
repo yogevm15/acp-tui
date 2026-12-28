@@ -81,7 +81,7 @@ impl App {
 
         let reverted = self.undo_log.revert_since(self.item_turns[user_idx]);
         self.truncate_timeline(user_idx);
-        self.composer.set_text(&prompt);
+        self.composer.replace_text(&prompt);
         self.refresh_completion();
         self.report_rewind(turns_removed, &reverted);
         if self.client.is_some() {
@@ -259,7 +259,7 @@ mod tests {
         update["toolCallId"] = "t".into();
         app.apply_session_update(SessionNotification {
             session_id: "s".into(),
-            update: SessionUpdate::from_value(update),
+            update: serde_json::from_value(update).unwrap(),
         });
     }
 

@@ -881,7 +881,16 @@ pub(super) fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect) {
         if let Some(span) = spans.iter().find(|s| s.item_idx == anchor.item_idx) {
             let mut desired_start = match anchor.old_item_start.checked_sub(anchor.old_start) {
                 Some(offset) => span.start_line.saturating_sub(offset),
-                None => span.start_line,
+                // The item began above the view: keep the same line of it at the top if it still
+                // has that many.
+                None => {
+                    let line = span.start_line + anchor.old_start - anchor.old_item_start;
+                    if line < span.end_line {
+                        line
+                    } else {
+                        span.start_line
+                    }
+                }
             };
             if anchor.expanding && span.end_line > desired_start.saturating_add(height) {
                 desired_start =
@@ -957,7 +966,6 @@ pub(super) fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect) {
     }
     .intersection(f.area());
     app.timeline_hit.inner_rect = inner_rect;
-    app.timeline_hit.inner_y = inner.y;
     app.timeline_hit.visible_start = start;
     app.timeline_hit.spans = spans;
 
@@ -976,7 +984,9 @@ pub(super) fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect) {
         );
     }
     if app.scroll_from_bottom > 0 {
-        let label = format!(" ↓ {} more lines · esc to jump ", app.scroll_from_bottom);
+        // While a turn runs, Esc interrupts it.
+        let jump = if app.busy { "ctrl+end" } else { "esc" };
+        let label = format!(" ↓ {} more lines · {jump} to jump ", app.scroll_from_bottom);
         let w = label.width() as u16;
         let r = Rect {
             x: area.x + area.width.saturating_sub(w + 2),

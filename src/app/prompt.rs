@@ -45,7 +45,7 @@ impl App {
         if !self.composer.is_empty() {
             parts.push(self.composer.text());
         }
-        self.composer.set_text(&parts.join("\n\n"));
+        self.composer.replace_text(&parts.join("\n\n"));
         self.toast("Queued messages moved back to the input", false);
     }
 
@@ -268,6 +268,11 @@ impl App {
         self.store.append_history(&text);
         self.composer.take_text();
         self.completion = None;
+        self.submit_text(text);
+    }
+
+    /// Runs a local command, or sends, steers or queues the text, without touching the input.
+    pub(super) fn submit_text(&mut self, text: String) {
         if self.try_local_command(text.trim()) {
             return;
         }
@@ -394,14 +399,9 @@ impl App {
                 self.clear_timeline();
                 self.toast("Timeline cleared (the agent keeps its context)", false);
             }
-            "logs" => {
-                self.modal = Some(ActiveModal::Logs(LogsModalState {
-                    scroll: 0,
-                    filter: String::new(),
-                }))
-            }
+            "logs" => self.open_logs(),
             "yolo" => self.toggle_auto_approve(),
-            "keys" | "help" => self.modal = Some(ActiveModal::Help(HelpModalState { scroll: 0 })),
+            "keys" | "help" => self.open_help(),
             "login" => self.open_auth_picker(),
             "logout" => self.logout(),
             "quit" | "exit" => self.should_quit = true,

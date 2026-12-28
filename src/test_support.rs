@@ -1,13 +1,16 @@
 //! Helpers shared by the unit and end-to-end tests.
 
-use crate::acp::client::AgentEvent;
+use crate::acp::client::{AcpEvent, AgentEvent, PendingElicitation, PendingPermission};
+use crate::acp::types::{CreateElicitationResponse, RequestPermissionResponse};
 use crate::app::{App, AppInit, AppMsg};
 use crate::config::{AppStateStore, ResolvedAgentProfile};
 use crate::ui::theme::Theme;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::sync::oneshot;
 
 pub fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
@@ -125,6 +128,39 @@ pub fn null_store() -> AppStateStore {
 /// An app without an agent, for tests that inject events themselves.
 pub fn test_app() -> App {
     Harness::new(&repo_dir(), null_store(), mock_profile(&[])).app
+}
+
+/// Lets the agent ask for permission. The id and the name of each option are its kind.
+pub fn request_permission(
+    app: &mut App,
+    session_id: &str,
+    tool_call: Value,
+    option_kinds: &[&str],
+) -> oneshot::Receiver<RequestPermissionResponse> {
+    let options: Vec<Value> = option_kinds
+        .iter()
+        .map(|k| json!({ "optionId": k, "name": k, "kind": k }))
+        .collect();
+    let request = json!({ "sessionId": session_id, "toolCall": tool_call, "options": options });
+    let (responder, answer) = oneshot::channel();
+    app.handle_acp(AcpEvent::PermissionRequest(PendingPermission {
+        request: serde_json::from_value(request).unwrap(),
+        responder,
+    }));
+    answer
+}
+
+/// Lets the agent ask for input with an `elicitation/create` request.
+pub fn request_input(
+    app: &mut App,
+    request: Value,
+) -> oneshot::Receiver<CreateElicitationResponse> {
+    let (responder, answer) = oneshot::channel();
+    app.handle_acp(AcpEvent::ElicitationRequest(PendingElicitation {
+        request: serde_json::from_value(request).unwrap(),
+        responder,
+    }));
+    answer
 }
 
 /// Draws one frame and returns its text, one string per row.

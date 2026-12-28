@@ -1,6 +1,5 @@
 use crate::acp::client::{PendingElicitation, PendingPermission, RpcLogEntry};
-use crate::acp::terminal_mgr::TerminalSnapshot;
-use crate::acp::types::{AvailableCommand, Cost, PlanEntry, SessionInfo, ToolCallLocation, Usage};
+use crate::acp::types::{AvailableCommand, Cost, SessionInfo, ToolCallLocation, Usage};
 use chrono::{DateTime, Local};
 use ratatui::layout::Rect;
 use serde_json::Value;
@@ -229,6 +228,24 @@ pub enum PaletteAction {
 }
 
 #[derive(Debug, Clone)]
+pub struct PaletteModalState {
+    pub query: String,
+    pub items: Vec<PaletteItem>,
+    pub selected: usize,
+}
+
+impl PaletteModalState {
+    pub fn filtered_indices(&self) -> Vec<usize> {
+        let keys: Vec<String> = self
+            .items
+            .iter()
+            .map(|i| format!("{} {}", i.title, i.subtitle))
+            .collect();
+        crate::ui::composer::rank_candidates(&self.query, &keys)
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct PickerEntry {
     pub id: String,
     pub label: String,
@@ -259,12 +276,28 @@ pub struct PickerModalState {
 
 impl PickerModalState {
     pub fn filtered_indices(&self) -> Vec<usize> {
+        if matches!(self.kind, PickerKind::History) {
+            return self.matching_history();
+        }
         let keys: Vec<String> = self
             .items
             .iter()
             .map(|i| format!("{} {}", i.label, i.id))
             .collect();
         crate::ui::composer::rank_candidates(&self.query, &keys)
+    }
+
+    /// Prompts that contain all words of the query, still ordered from new to old.
+    fn matching_history(&self) -> Vec<usize> {
+        let query = self.query.to_lowercase();
+        let words: Vec<&str> = query.split_whitespace().collect();
+        let matches = |prompt: &str| {
+            let prompt = prompt.to_lowercase();
+            words.iter().all(|w| prompt.contains(w))
+        };
+        (0..self.items.len())
+            .filter(|&i| words.is_empty() || matches(&self.items[i].id))
+            .collect()
     }
 }
 
@@ -274,6 +307,8 @@ pub struct SessionPickerState {
     pub sessions: Vec<SessionInfo>,
     pub selected: usize,
     pub loading: bool,
+    /// The session that is deleted if the user confirms it.
+    pub confirm_delete: Option<String>,
 }
 
 impl SessionPickerState {
@@ -291,6 +326,12 @@ impl SessionPickerState {
             })
             .collect();
         crate::ui::composer::rank_candidates(&self.query, &keys)
+    }
+
+    pub fn remove(&mut self, session_id: &str) {
+        self.sessions.retain(|s| s.session_id != session_id);
+        let shown = self.filtered_indices().len();
+        self.selected = self.selected.min(shown.saturating_sub(1));
     }
 }
 
@@ -317,20 +358,33 @@ pub struct PermissionModalState {
     pub diff_scroll: usize,
 }
 
+/// JSON type of a value that is entered as text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputType {
+    Text,
+    Integer,
+    Number,
+}
+
+/// `None` in a field means that the user has not answered it. Options are `(value, label)`.
 #[derive(Debug, Clone)]
 pub enum ElicitationFieldKind {
-    Text,
-    Number {
-        integer: bool,
+    Input {
+        text: String,
+        ty: InputType,
+        /// Whether the text is a comma-separated list, for arrays without fixed options.
+        list: bool,
     },
-    Boolean,
+    Boolean(Option<bool>),
     SingleSelect {
         options: Vec<(String, String)>,
-    }, // (value, label)
+        selected: Option<usize>,
+    },
     MultiSelect {
         options: Vec<(String, String)>,
         checked: Vec<bool>,
         cursor: usize,
+        answered: bool,
     },
 }
 
@@ -341,15 +395,22 @@ pub struct ElicitationField {
     pub description: Option<String>,
     pub required: bool,
     pub kind: ElicitationFieldKind,
-    pub text_val: String,
-    pub bool_val: bool,
-    pub select_idx: usize,
+}
+
+/// Progress of opening the link of a URL elicitation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkState {
+    NotOpened,
+    Opening,
+    /// The browser could not be started, so the user has to open the link by hand.
+    Failed,
 }
 
 #[derive(Debug)]
 pub struct ElicitationModalState {
     pub pending: PendingElicitation,
     pub is_url_mode: bool,
+    pub link: LinkState,
     pub fields: Vec<ElicitationField>,
     pub focused_field: usize,
 }
@@ -379,11 +440,7 @@ impl RewindModalState {
 
 #[derive(Debug)]
 pub enum ActiveModal {
-    CommandPalette {
-        query: String,
-        items: Vec<PaletteItem>,
-        selected: usize,
-    },
+    CommandPalette(PaletteModalState),
     Picker(PickerModalState),
     Sessions(SessionPickerState),
     Rewind(RewindModalState),
@@ -464,17 +521,6 @@ pub fn merge_rpc_log(logs: &mut Vec<RpcLogEntry>, entry: RpcLogEntry) {
     logs.push(entry);
 }
 
-pub fn update_terminal_map(
-    terminals: &mut HashMap<String, TerminalSnapshot>,
-    snap: TerminalSnapshot,
-) {
-    terminals.insert(snap.terminal_id.clone(), snap);
-}
-
-pub fn update_plan_entries(target: &mut Vec<PlanEntry>, entries: Vec<PlanEntry>) {
-    *target = entries;
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TimelinePos {
     pub line: usize,
@@ -523,7 +569,6 @@ pub struct TimelineHitMap {
     pub jump_pill_rect: Option<Rect>,
     pub completion_rect: Option<Rect>,
     pub toast_rects: Vec<Rect>,
-    pub inner_y: u16,
     pub visible_start: usize,
     pub spans: Vec<TimelineHitSpan>,
 }

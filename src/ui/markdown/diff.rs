@@ -2,6 +2,7 @@
 
 use super::strip_ansi;
 use super::wrap::truncate;
+use crate::ui::cells;
 use crate::ui::theme::Theme;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -21,7 +22,8 @@ pub struct DiffSummary {
 
 /// Compute a rich unified diff with line numbers and red/green styling using `similar`.
 ///
-/// Diffs of large rewritten files are approximate, as the search for a minimal one is cut short.
+/// Long lines are cut off in a preview, which is a diff with `max_display_lines`, and wrapped
+/// otherwise. Diffs of large rewritten files are approximate, as the search for a minimal one is cut short.
 pub fn render_unified_diff(
     old_text: Option<&str>,
     new_text: &str,
@@ -48,6 +50,7 @@ pub fn render_unified_diff(
     let style = LineStyle {
         theme,
         max_width,
+        wrap: max_display_lines.is_none(),
         number_w: line_count.to_string().len().max(4),
         show_cr: mixes_line_endings(old, new_text),
         show_missing_newline: !old.is_empty()
@@ -59,10 +62,10 @@ pub fn render_unified_diff(
     let mut total_lines = 0;
     let mut lines = Vec::new();
     // Lines beyond the limit are only counted.
-    let mut push = |line: &dyn Fn() -> Line<'static>| {
+    let mut push = |rows: &dyn Fn() -> Vec<Line<'static>>| {
         total_lines += 1;
         if total_lines <= limit {
-            lines.push(line());
+            lines.extend(rows());
         }
     };
     for group in diff.grouped_ops(3) {
@@ -72,10 +75,10 @@ pub fn render_unified_diff(
         push(&|| {
             let old = hunk_range(first.old_range().start..last.old_range().end);
             let new = hunk_range(first.new_range().start..last.new_range().end);
-            Line::from(Span::styled(
+            vec![Line::from(Span::styled(
                 format!("@@ -{old} +{new} @@"),
                 Style::default().fg(theme.accent),
-            ))
+            ))]
         });
         for change in group.iter().flat_map(|op| diff.iter_changes(op)) {
             push(&|| style.change(&change));
@@ -83,7 +86,7 @@ pub fn render_unified_diff(
                 && change.tag() != ChangeTag::Equal
                 && change.missing_newline()
             {
-                push(&|| style.missing_newline());
+                push(&|| vec![style.missing_newline()]);
             }
         }
     }
@@ -128,6 +131,7 @@ fn mixes_line_endings(old: &str, new: &str) -> bool {
 struct LineStyle<'a> {
     theme: &'a Theme,
     max_width: usize,
+    wrap: bool,
     /// Width of each of the two line number columns.
     number_w: usize,
     show_cr: bool,
@@ -135,7 +139,7 @@ struct LineStyle<'a> {
 }
 
 impl LineStyle<'_> {
-    fn change(&self, change: &Change<&str>) -> Line<'static> {
+    fn change(&self, change: &Change<&str>) -> Vec<Line<'static>> {
         let theme = self.theme;
         let (sign, style) = match change.tag() {
             ChangeTag::Delete => (
@@ -155,10 +159,19 @@ impl LineStyle<'_> {
             text.push('␍');
         }
         let text_w = self.max_width.saturating_sub(2 * self.number_w + 6).max(16);
-        Line::from(vec![
-            self.gutter(&number(change.old_index()), &number(change.new_index())),
-            Span::styled(format!(" {sign} {}", truncate(&text, text_w)), style),
-        ])
+        let rows = if self.wrap {
+            cells::split(&text, text_w)
+        } else {
+            vec![truncate(&text, text_w)]
+        };
+        let first = self.gutter(&number(change.old_index()), &number(change.new_index()));
+        let gutters = std::iter::once(first).chain(std::iter::repeat_with(|| self.gutter("", "")));
+        rows.iter()
+            .zip(gutters)
+            .map(|(row, gutter)| {
+                Line::from(vec![gutter, Span::styled(format!(" {sign} {row}"), style)])
+            })
+            .collect()
     }
 
     fn missing_newline(&self) -> Line<'static> {
@@ -191,6 +204,17 @@ mod tests {
             .iter()
             .map(Line::to_string)
             .collect()
+    }
+
+    #[test]
+    fn long_lines_wrap_unless_the_diff_is_a_preview() {
+        let line = "0123456789".repeat(6);
+        let full = render(None, &line);
+        assert_eq!(full.len(), 3);
+        assert!(full[1].ends_with("012345") && full[2].starts_with("          │ + 6789"));
+        let preview = render_unified_diff(None, &line, 60, Some(5), &Theme::opencode_dark());
+        assert_eq!(preview.lines.len(), 2);
+        assert!(preview.lines[1].to_string().ends_with('…'));
     }
 
     #[test]
