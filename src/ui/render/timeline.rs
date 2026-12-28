@@ -957,7 +957,7 @@ fn layout_timeline(app: &mut App, width: u16) -> Vec<TimelineHitSpan> {
 }
 
 /// Copies of the given lines of the timeline as it was laid out last.
-fn timeline_lines(app: &App, range: Range<usize>) -> Vec<Line<'static>> {
+pub fn timeline_lines(app: &App, range: Range<usize>) -> Vec<Line<'static>> {
     if app.timeline.is_empty() {
         let width = app.timeline_hit.inner_rect.width as usize;
         let lines = welcome_lines(app, width).into_iter();
@@ -988,14 +988,6 @@ fn timeline_lines(app: &App, range: Range<usize>) -> Vec<Line<'static>> {
         }));
     }
     out
-}
-
-/// The plain text of the given lines of the timeline as it was laid out last.
-pub fn timeline_text(app: &App, range: Range<usize>) -> Vec<String> {
-    timeline_lines(app, range)
-        .iter()
-        .map(line_plain_text)
-        .collect()
 }
 
 /// The line that belongs on the top row so that the reader keeps their place although content
@@ -1038,7 +1030,14 @@ fn anchored_top(app: &mut App, last: &TimelineHitMap, height: usize) -> Option<u
 }
 
 /// `last` tells where everything was in the previous frame.
-pub(super) fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect, last: &TimelineHitMap) {
+/// `last` and `selected` are the layout and the selected text of the last frame.
+pub(super) fn draw_timeline(
+    f: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    last: &TimelineHitMap,
+    selected: Option<&str>,
+) {
     let inner = area.inner(Margin {
         horizontal: 2,
         vertical: 0,
@@ -1065,8 +1064,15 @@ pub(super) fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect, last: &Tim
     let start = max_scroll - app.scroll_from_bottom;
     app.timeline_hit.visible_start = start;
 
+    app.clear_changed_selection(selected);
     let mut lines = timeline_lines(app, start..(start + height).min(total));
-    highlight_timeline_selection(app, &mut lines, start);
+    if let Some((from, to)) = app.timeline_selection() {
+        for (i, line) in (start..).zip(&mut lines) {
+            if let Some(cols) = selected_columns(i, from, to) {
+                *line = highlight_line_selection(line, cols, app.theme.selection_bg);
+            }
+        }
+    }
     render(f, Paragraph::new(lines), text_area);
 
     let has_scrollbar = total > height;
@@ -1080,38 +1086,6 @@ pub(super) fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect, last: &Tim
     }
     if app.scroll_from_bottom > 0 {
         draw_jump_pill(f, app, area);
-    }
-}
-
-/// `start` is the number of the first of `lines` in the timeline.
-fn highlight_timeline_selection(app: &App, lines: &mut [Line<'static>], start: usize) {
-    let Some(SelectionState::Timeline {
-        anchor,
-        focus,
-        moved,
-        ..
-    }) = &app.selection
-    else {
-        return;
-    };
-    if !moved && anchor == focus {
-        return;
-    }
-    let (from, to) = (anchor.min(focus), anchor.max(focus));
-    for (line_idx, line) in (start..).zip(lines) {
-        if line_idx < from.line || line_idx > to.line {
-            continue;
-        }
-        let col_start = if line_idx == from.line { from.col } else { 0 };
-        let full_to_end = line_idx < to.line;
-        let col_end = if full_to_end { usize::MAX } else { to.col };
-        *line = highlight_line_selection(
-            std::mem::take(line),
-            col_start,
-            col_end,
-            full_to_end,
-            app.theme.selection_bg,
-        );
     }
 }
 
@@ -1249,18 +1223,21 @@ mod tests {
     }
 
     #[test]
-    fn timeline_text_matches_the_screen() {
+    fn timeline_lines_match_the_screen() {
         let mut app = long_session();
         app.scroll_from_bottom = 17;
         let rows = screen(&mut app, 90, 24);
         let start = app.timeline_hit.visible_start;
         let height = app.last_timeline_height;
-        let text = timeline_text(&app, start..start + height);
+        let text = timeline_lines(&app, start..start + height);
         assert_eq!(text.len(), height);
         for (row, line) in rows[1..].iter().zip(&text) {
-            assert!(row.contains(line.trim_end()), "{row:?} != {line:?}");
+            assert!(
+                row.contains(line.to_string().trim_end()),
+                "{row:?} != {line:?}"
+            );
         }
-        let all = timeline_text(&app, 0..app.last_total_lines);
+        let all = timeline_lines(&app, 0..app.last_total_lines);
         assert_eq!(all[start..start + height], text);
     }
 

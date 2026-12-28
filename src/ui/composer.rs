@@ -1,11 +1,8 @@
-use crate::acp::types::{ContentBlock, EmbeddedResourceContents, PromptCapabilities};
 use crate::ui::cells;
-use base64::Engine;
-use ignore::WalkBuilder;
+use crate::ui::mentions;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
 
 const PASTE_TOKEN_BASE: u32 = 0x10_0000;
 const PASTE_TOKEN_MAX: u32 = 0x10_FFFD;
@@ -269,7 +266,6 @@ impl Composer {
     }
 
     /// Whether the input shows a recalled prompt that has not been edited.
-    #[allow(dead_code)]
     pub fn is_browsing_history(&self) -> bool {
         self.history_index.is_some()
     }
@@ -708,40 +704,27 @@ impl Composer {
         self.col = self.lines[0].len();
     }
 
-    /// Returns `(start_byte_in_row, query)` if cursor is actively typing an `@file` reference.
+    /// Returns `(start_byte_in_row, path_so_far)` while the cursor is in an `@file` reference.
     pub fn active_at_mention(&self) -> Option<(usize, String)> {
-        let line = &self.lines[self.row];
-        let prefix = &line[..self.col];
-        let at_pos = prefix.rfind('@')?;
-        // `@` must be at start of line or preceded by whitespace
-        if at_pos > 0 {
-            let prev_ch = prefix[..at_pos].chars().next_back()?;
-            if !prev_ch.is_whitespace() {
-                return None;
-            }
-        }
-        let query = &prefix[at_pos + 1..];
-        if query.contains(char::is_whitespace)
-            || query.chars().any(|c| self.pastes.contains_key(&c))
-        {
-            return None;
-        }
-        Some((at_pos, query.to_string()))
+        let before = &self.lines[self.row][..self.col];
+        let (start, query) = mentions::open_mention(before)?;
+        let has_paste = query.chars().any(|c| self.pastes.contains_key(&c));
+        (!has_paste).then(|| (start, query.to_string()))
     }
 
     pub fn complete_at_mention(&mut self, rel_path: &str) {
-        let Some((at_pos, _)) = self.active_at_mention() else {
+        let Some((start, _)) = self.active_at_mention() else {
             return;
         };
-        let line = &self.lines[self.row];
-        let tail = &line[self.col..];
-        let end_rel = tail.find(char::is_whitespace).unwrap_or(tail.len());
-        let end_abs = self.col + end_rel;
-
         self.push_undo();
-        let replacement = format!("@{rel_path} ");
-        self.lines[self.row].replace_range(at_pos..end_abs, &replacement);
-        self.col = at_pos + replacement.len();
+        let line = &mut self.lines[self.row];
+        let end = self.col + mentions::rest_of_mention(&line[start..self.col], &line[self.col..]);
+        let mut mention = mentions::format_mention(rel_path);
+        if line[end..].is_empty() {
+            mention.push(' ');
+        }
+        line.replace_range(start..end, &mention);
+        self.col = start + mention.len();
     }
 }
 
@@ -781,263 +764,6 @@ fn paste_label(normalized: &str) -> String {
     } else {
         let chars = normalized.chars().count();
         format!("[Pasted ~{chars} chars]")
-    }
-}
-
-// ============================================================================
-// Fuzzy Scorer & Workspace File Indexer (`@file` Picker)
-// ============================================================================
-
-pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i64> {
-    if query.is_empty() {
-        return Some(0);
-    }
-    let q_lower: Vec<char> = query.to_lowercase().chars().collect();
-    let c_lower: Vec<char> = candidate.to_lowercase().chars().collect();
-
-    // Fast exact substring bonus
-    let q_str: String = q_lower.iter().collect();
-    let c_str: String = c_lower.iter().collect();
-    let basename = candidate
-        .rsplit('/')
-        .next()
-        .unwrap_or(candidate)
-        .to_lowercase();
-
-    if basename == q_str {
-        return Some(10_000);
-    }
-    if basename.starts_with(&q_str) {
-        return Some(8_000 - basename.len() as i64);
-    }
-    if let Some(pos) = basename.find(&q_str) {
-        return Some(6_000 - (pos as i64 * 10) - candidate.len() as i64);
-    }
-    if let Some(pos) = c_str.find(&q_str) {
-        return Some(4_000 - (pos as i64 * 5) - candidate.len() as i64);
-    }
-
-    // Subsequence match with consecutive & path-separator bonuses
-    let mut qi = 0usize;
-    let mut score = 0i64;
-    let mut prev_match_idx: Option<usize> = None;
-
-    for (ci, &ch) in c_lower.iter().enumerate() {
-        if qi < q_lower.len() && ch == q_lower[qi] {
-            score += 20;
-            if prev_match_idx == Some(ci.saturating_sub(1)) {
-                score += 25;
-            }
-            if ci == 0
-                || matches!(
-                    c_lower.get(ci.saturating_sub(1)),
-                    Some('/' | '_' | '-' | '.')
-                )
-            {
-                score += 30;
-            }
-            prev_match_idx = Some(ci);
-            qi += 1;
-        }
-    }
-
-    if qi == q_lower.len() {
-        Some(score - candidate.len() as i64)
-    } else {
-        None
-    }
-}
-
-/// Ranks candidates for a query. Exact, prefix, word-prefix and substring matches come first;
-/// loose subsequence matches are used only when nothing matches better.
-pub fn rank_candidates<S: AsRef<str>>(query: &str, candidates: &[S]) -> Vec<usize> {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        return (0..candidates.len()).collect();
-    }
-    let words: Vec<&str> = q.split_whitespace().collect();
-    let mut scored: Vec<(u8, i64, usize)> = Vec::new();
-    for (i, c) in candidates.iter().enumerate() {
-        let cl = c.as_ref().to_lowercase();
-        let tier = if cl == q {
-            Some((0, 0))
-        } else if cl.starts_with(&q) {
-            Some((1, cl.len() as i64))
-        } else if let Some(pos) = cl
-            .match_indices(|ch: char| !ch.is_alphanumeric())
-            .map(|(p, sep)| p + sep.len())
-            .find(|&p| cl[p..].starts_with(&q))
-        {
-            Some((2, pos as i64))
-        } else if let Some(pos) = cl.find(&q) {
-            Some((3, pos as i64))
-        } else if words.len() > 1 && words.iter().all(|w| cl.contains(w)) {
-            Some((3, cl.len() as i64))
-        } else {
-            fuzzy_score(&q, &cl).map(|s| (4, -s))
-        };
-        if let Some((t, k)) = tier {
-            scored.push((t, k, i));
-        }
-    }
-    let has_strong = scored.iter().any(|(t, _, _)| *t < 4);
-    if has_strong {
-        scored.retain(|(t, _, _)| *t < 4);
-    }
-    scored.sort();
-    scored.into_iter().map(|(_, _, i)| i).collect()
-}
-
-pub fn scan_workspace_files(cwd: &Path, max_files: usize) -> Vec<String> {
-    let mut files = Vec::new();
-    let walker = WalkBuilder::new(cwd)
-        .hidden(false)
-        .git_ignore(true)
-        .git_global(true)
-        .git_exclude(true)
-        .filter_entry(|entry| {
-            let name = entry.file_name().to_string_lossy();
-            !matches!(
-                name.as_ref(),
-                ".git" | "node_modules" | "target" | ".idea" | ".next" | "dist" | "__pycache__"
-            )
-        })
-        .build();
-
-    for entry in walker.flatten() {
-        if files.len() >= max_files {
-            break;
-        }
-        if entry.file_type().is_some_and(|ft| ft.is_file())
-            && let Ok(rel) = entry.path().strip_prefix(cwd)
-        {
-            let s = rel.to_string_lossy().into_owned();
-            if !s.is_empty() {
-                files.push(s);
-            }
-        }
-    }
-    files.sort();
-    files
-}
-
-#[derive(Debug, Clone)]
-pub struct ResolvedPromptPayload {
-    pub blocks: Vec<ContentBlock>,
-    pub attached_labels: Vec<String>,
-}
-
-fn image_mime_for_ext(path: &Path) -> Option<&'static str> {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())?
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "gif" => Some("image/gif"),
-        "webp" => Some("image/webp"),
-        _ => None,
-    }
-}
-
-fn parse_mention_token(token: &str) -> (&str, Option<(usize, Option<usize>)>) {
-    // Supports `@src/main.rs` or `@src/main.rs:10-30` or `@src/main.rs:10`
-    if let Some((path_part, range_part)) = token.rsplit_once(':') {
-        if let Some((start_s, end_s)) = range_part.split_once('-') {
-            if let (Ok(s), Ok(e)) = (start_s.parse::<usize>(), end_s.parse::<usize>()) {
-                return (path_part, Some((s, Some(e))));
-            }
-        } else if let Ok(s) = range_part.parse::<usize>() {
-            return (path_part, Some((s, None)));
-        }
-    }
-    (token, None)
-}
-
-/// Build ACP `ContentBlock`s from user prompt text, resolving `@file` and `@image` mentions!
-pub fn build_prompt_blocks(
-    raw_text: &str,
-    cwd: &Path,
-    caps: &PromptCapabilities,
-) -> ResolvedPromptPayload {
-    let mut blocks: Vec<ContentBlock> = Vec::new();
-    let mut attached_labels: Vec<String> = Vec::new();
-    let mut seen_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-
-    for word in raw_text.split_whitespace() {
-        let Some(after_at) = word.strip_prefix('@') else {
-            continue;
-        };
-        let trimmed = after_at.trim_end_matches(&[',', ';', ')', ']'][..]);
-        if trimmed.is_empty() {
-            continue;
-        }
-        let (rel_str, line_range) = parse_mention_token(trimmed);
-        let full_path = if Path::new(rel_str).is_absolute() {
-            PathBuf::from(rel_str)
-        } else {
-            cwd.join(rel_str)
-        };
-        if !full_path.is_file() || !seen_paths.insert(full_path.clone()) {
-            continue;
-        }
-
-        let uri = format!("file://{}", full_path.display());
-
-        // 1. Image attachment
-        if let Some(mime) = image_mime_for_ext(&full_path)
-            && caps.image
-            && let Ok(bytes) = std::fs::read(&full_path)
-        {
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            blocks.push(ContentBlock::Image {
-                data: b64,
-                mime_type: mime.to_string(),
-                uri: Some(uri),
-            });
-            attached_labels.push(format!("🖼 {rel_str}"));
-            continue;
-        }
-
-        // 2. Text file attachment (Embedded Resource if supported, else ResourceLink)
-        if let Ok(content) = std::fs::read_to_string(&full_path) {
-            let sliced = if let Some((start, end_opt)) = line_range {
-                let all_lines: Vec<&str> = content.lines().collect();
-                let s_idx = start.saturating_sub(1).min(all_lines.len());
-                let e_idx = end_opt.unwrap_or(start).min(all_lines.len()).max(s_idx);
-                all_lines[s_idx..e_idx].join("\n")
-            } else {
-                content
-            };
-
-            if caps.embedded_context {
-                blocks.push(ContentBlock::Resource {
-                    resource: EmbeddedResourceContents {
-                        uri,
-                        mime_type: Some("text/plain".to_string()),
-                        text: Some(sliced),
-                        blob: None,
-                    },
-                });
-            } else {
-                blocks.push(ContentBlock::ResourceLink {
-                    uri,
-                    name: rel_str.to_string(),
-                    title: Some(rel_str.to_string()),
-                    description: None,
-                    mime_type: Some("text/plain".to_string()),
-                });
-            }
-            attached_labels.push(format!("📄 {trimmed}"));
-        }
-    }
-
-    blocks.insert(0, ContentBlock::text(raw_text));
-    ResolvedPromptPayload {
-        blocks,
-        attached_labels,
     }
 }
 

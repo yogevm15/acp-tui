@@ -5,6 +5,7 @@ use super::*;
 impl App {
     pub fn handle_paste(&mut self, text: String) {
         self.dirty = true;
+        self.clear_selection();
         if self.pastes_into_composer() {
             self.composer.paste(&text);
             if self.modal.is_none() {
@@ -57,9 +58,6 @@ impl App {
         if self.modal.is_some() {
             self.handle_modal_key(key);
             if self.modal.is_none() {
-                if matches!(self.selection, Some(SelectionState::Screen { .. })) {
-                    self.clear_selection();
-                }
                 if !is_interaction {
                     // A repeat of the key that closed this dialog must not answer a request.
                     self.last_typed_at = Some(Instant::now());
@@ -67,6 +65,9 @@ impl App {
                 self.show_next_interaction();
             }
             return;
+        }
+        if !keeps_selection(&key) {
+            self.clear_selection();
         }
 
         let ctrl = is_ctrl(&key);
@@ -284,7 +285,7 @@ impl App {
             KeyCode::Up => {
                 if self.composer.is_empty() && !self.queued.is_empty() {
                     if let Some(last) = self.queued.pop_back() {
-                        self.composer.set_text(&last);
+                        self.composer.set_text(&last.text);
                         self.toast("Editing the queued message", false);
                     }
                 } else {
@@ -296,6 +297,17 @@ impl App {
             KeyCode::Char(c) if is_text_key(&key) => self.composer.insert_char(c),
             _ => {}
         }
+    }
+}
+
+/// Keys that copy or clear the selection or scroll the conversation. All others discard it, so that
+/// Ctrl+C and Esc act on what the user did last.
+fn keeps_selection(key: &KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Esc | KeyCode::PageUp | KeyCode::PageDown => true,
+        KeyCode::Char('c') | KeyCode::Home | KeyCode::End => is_ctrl(key),
+        KeyCode::Up | KeyCode::Down => key.modifiers.contains(KeyModifiers::SHIFT),
+        _ => false,
     }
 }
 

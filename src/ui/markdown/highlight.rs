@@ -3,6 +3,7 @@
 use super::strip_ansi;
 use super::wrap::{truncate, wrap_styled_spans};
 use crate::ui::cells;
+use crate::ui::selectable::{decoration, decoration_line};
 use crate::ui::theme::Theme;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
@@ -76,14 +77,14 @@ pub fn highlight_code_block(
         info => truncate(info, rule_w - 5),
     };
 
-    let mut out = vec![Line::from(vec![
+    let mut out = vec![decoration_line(Line::from(vec![
         Span::styled(format!("╭─ {label} "), dim),
         Span::styled("─".repeat(rule_w - 4 - cells::width(&label)), border),
-    ])];
+    ]))];
     let code = strip_ansi(code);
     if code.is_empty() {
         out.push(Line::from(vec![
-            Span::styled("│ ", border),
+            decoration(Span::styled("│ ", border)),
             Span::styled("(empty)", dim),
         ]));
     }
@@ -91,14 +92,14 @@ pub fn highlight_code_block(
         out.extend(wrap_styled_spans(
             spans,
             max_width,
-            vec![Span::styled("│ ", border)],
+            vec![decoration(Span::styled("│ ", border))],
             vec![Span::styled("│ ↪ ", dim)],
         ));
     }
-    out.push(Line::from(Span::styled(
+    out.push(decoration_line(Line::from(Span::styled(
         format!("╰{}", "─".repeat(rule_w - 1)),
         border,
-    )));
+    ))));
     out
 }
 

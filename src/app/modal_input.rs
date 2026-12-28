@@ -27,6 +27,7 @@ impl App {
             self.clear_selection();
             return;
         }
+        self.clear_selection();
         let Some(modal) = self.modal.take() else {
             return;
         };

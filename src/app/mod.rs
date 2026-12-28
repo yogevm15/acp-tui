@@ -28,9 +28,9 @@ use crate::acp::terminal_mgr::TerminalSnapshot;
 use crate::acp::types::*;
 use crate::config::{AppStateStore, ResolvedAgentProfile, SavedPrefs};
 use crate::state::*;
-use crate::ui::composer::{
-    Composer, build_prompt_blocks, fuzzy_score, rank_candidates, scan_workspace_files,
-};
+use crate::ui::composer::Composer;
+use crate::ui::fuzzy::{FileIndex, rank_candidates};
+use crate::ui::mentions::{Prompt, ResolvedPromptPayload, build_prompt_blocks};
 use crate::ui::render::SIDEBAR_MIN_COLUMNS;
 use crate::ui::theme::Theme;
 use base64::Engine;
@@ -39,6 +39,7 @@ use crossterm::event::{
 };
 use input::{is_ctrl, is_text_key, is_typing};
 use pickers::exact_match;
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 use serde_json::Value;
@@ -108,7 +109,7 @@ pub enum AppMsg {
     },
     PromptDone(Result<PromptResponse, RpcError>),
     SteerResult {
-        text: String,
+        prompt: Prompt,
         attachments: Vec<String>,
         result: Result<Value, RpcError>,
     },
@@ -123,7 +124,7 @@ pub enum AppMsg {
         agent_id: String,
         session_id: String,
     },
-    FileIndex(Vec<String>),
+    FileIndex(FileIndex),
     Info(String),
     Error(String),
 }
@@ -210,17 +211,19 @@ pub struct App {
     pub last_turn_tps: Option<(f64, bool)>,
     pub last_turn_cancelled: bool,
     pub cancel_requested: bool,
-    pub auth_retry_prompt: Option<String>,
+    pub auth_retry_prompt: Option<Prompt>,
+    /// The prompt of the running turn, in case it has to be sent again.
+    sent_prompt: Option<Prompt>,
     pub pending_rewind_context: Option<String>,
     /// The rewind context that went out with the running prompt.
     sent_rewind_context: Option<String>,
     pub pending_session_overrides: Option<SessionOverrides>,
-    pub queued: VecDeque<String>,
+    pub queued: VecDeque<Prompt>,
     pub steering_unsupported: bool,
 
     pub composer: Composer,
     pub completion: Option<CompletionPopup>,
-    pub file_index: Option<Vec<String>>,
+    pub file_index: Option<FileIndex>,
     pub file_index_loading: bool,
 
     pub modal: Option<ActiveModal>,
@@ -232,9 +235,9 @@ pub struct App {
     pub scroll_from_bottom: usize,
     pub last_total_lines: usize,
     pub last_timeline_height: usize,
-    pub last_screen_buf: ScreenTextBuffer,
+    pub last_screen_buf: Buffer,
     pub selection: Option<SelectionState>,
-    pub selection_dragging: bool,
+    pub mouse_drag: Option<MouseDrag>,
     pub toasts: Vec<ToastMessage>,
     pub show_sidebar: bool,
     pub show_thoughts: bool,
@@ -341,6 +344,7 @@ impl App {
             last_turn_cancelled: false,
             cancel_requested: false,
             auth_retry_prompt: None,
+            sent_prompt: None,
             pending_rewind_context: None,
             sent_rewind_context: None,
             pending_session_overrides: None,
@@ -358,9 +362,9 @@ impl App {
             scroll_from_bottom: 0,
             last_total_lines: 0,
             last_timeline_height: 20,
-            last_screen_buf: ScreenTextBuffer::default(),
+            last_screen_buf: Buffer::default(),
             selection: None,
-            selection_dragging: false,
+            mouse_drag: None,
             toasts: Vec::new(),
             show_sidebar,
             show_thoughts,
@@ -558,6 +562,7 @@ impl App {
         self.pending_rewind_context = None;
         self.sent_rewind_context = None;
         self.auth_retry_prompt = None;
+        self.sent_prompt = None;
         self.opening = false;
         self.settings_in_flight = 0;
         self.pending_session_overrides = None;
@@ -614,9 +619,6 @@ impl App {
             return;
         }
         self.show_sidebar = !self.show_sidebar;
-        if matches!(self.selection, Some(SelectionState::Screen { .. })) {
-            self.clear_selection();
-        }
         let show = self.show_sidebar;
         self.update_prefs(|p| p.show_sidebar = Some(show));
     }

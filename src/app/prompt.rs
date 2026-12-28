@@ -41,7 +41,7 @@ impl App {
         if self.queued.is_empty() {
             return;
         }
-        let mut parts: Vec<String> = self.queued.drain(..).collect();
+        let mut parts: Vec<String> = self.queued.drain(..).map(|p| p.text).collect();
         if !self.composer.is_empty() {
             parts.push(self.composer.text());
         }
@@ -88,15 +88,7 @@ impl App {
             Err(e) => {
                 if e.is_auth_required() {
                     self.status = ConnectionStatus::AuthRequired;
-                    self.auth_retry_prompt =
-                        self.timeline.iter().rev().find_map(|item| match item {
-                            TimelineItem::UserMessage {
-                                text,
-                                steered: false,
-                                ..
-                            } => Some(text.clone()),
-                            _ => None,
-                        });
+                    self.auth_retry_prompt = self.sent_prompt.take();
                     self.error(
                         "The agent requires authentication. The message is sent again after login.",
                     );
@@ -157,14 +149,14 @@ impl App {
         }
     }
 
-    pub fn send_prompt(&mut self, text: String) {
-        self.send_prompt_with(text, true);
+    pub fn send_prompt(&mut self, prompt: Prompt) {
+        self.send_prompt_with(prompt, true);
     }
 
     /// `echo`: whether to add the message to the timeline.
-    pub(super) fn send_prompt_with(&mut self, text: String, echo: bool) {
+    pub(super) fn send_prompt_with(&mut self, prompt: Prompt, echo: bool) {
         let (Some(client), Some(sid)) = (self.client.clone(), self.session_id.clone()) else {
-            self.queued.push_back(text);
+            self.queued.push_back(prompt);
             match self.status {
                 ConnectionStatus::Disconnected => self.toast(
                     "Not connected — the message waits until the agent reconnects",
@@ -181,8 +173,7 @@ impl App {
             }
             return;
         };
-        let caps = self.caps().prompt_capabilities;
-        let mut payload = build_prompt_blocks(&text, &self.cwd, &caps);
+        let mut payload = self.resolve_prompt(&prompt);
         if let Some(ctx) = self.pending_rewind_context.take()
             && let Some(ContentBlock::Text { text: t }) = payload.blocks.first_mut()
         {
@@ -192,7 +183,7 @@ impl App {
         if !self.session_has_prompt {
             self.session_has_prompt = true;
             if self.session_title.is_none() {
-                self.session_title = Some(title_from_prompt(&text));
+                self.session_title = Some(title_from_prompt(&prompt.text));
             }
             self.store.upsert_session_record(
                 &self.profile.id,
@@ -204,12 +195,13 @@ impl App {
         if echo {
             self.push_item(TimelineItem::UserMessage {
                 id: uuid::Uuid::new_v4().to_string(),
-                text,
+                text: prompt.text.clone(),
                 attachments: payload.attached_labels,
                 timestamp: chrono::Local::now(),
                 steered: false,
             });
         }
+        self.sent_prompt = Some(prompt);
         self.busy = true;
         self.cancel_requested = false;
         self.turn_started = Some(Instant::now());
@@ -220,28 +212,37 @@ impl App {
         tokio::spawn(async move { tx.send(AppMsg::PromptDone(response.await)) });
     }
 
-    pub(super) fn steer_or_queue(&mut self, text: String) {
+    /// Reads the mentioned files and tells the user about those that cannot be attached.
+    fn resolve_prompt(&mut self, prompt: &Prompt) -> ResolvedPromptPayload {
+        let caps = self.caps().prompt_capabilities;
+        let payload = build_prompt_blocks(prompt, &self.cwd, &caps);
+        for problem in &payload.problems {
+            self.toast(problem, true);
+        }
+        payload
+    }
+
+    pub(super) fn steer_or_queue(&mut self, prompt: Prompt) {
         let supports = self
             .init
             .as_ref()
             .is_some_and(InitializeResponse::supports_steering)
             && !self.steering_unsupported;
         let (Some(client), Some(sid)) = (self.client.clone(), self.session_id.clone()) else {
-            self.queued.push_back(text);
+            self.queued.push_back(prompt);
             return;
         };
         if !supports {
-            self.queued.push_back(text);
+            self.queued.push_back(prompt);
             self.toast("Queued — sends after the current turn", false);
             return;
         }
-        let caps = self.caps().prompt_capabilities;
-        let payload = build_prompt_blocks(&text, &self.cwd, &caps);
+        let payload = self.resolve_prompt(&prompt);
         let tx = self.session_sender();
         let response = client.steer(&sid, &payload.blocks);
         tokio::spawn(async move {
             tx.send(AppMsg::SteerResult {
-                text,
+                prompt,
                 attachments: payload.attached_labels,
                 result: response.await,
             });
@@ -265,25 +266,27 @@ impl App {
         if text.trim().is_empty() {
             return;
         }
+        // Pastes are single placeholder characters in `lines`, so mentions in them do not count.
+        let prompt = Prompt::new(text.clone(), &self.composer.lines.join("\n"));
         self.composer.record_history(&text);
         self.store.append_history(&text);
         self.composer.take_text();
         self.completion = None;
-        self.submit_text(text);
+        self.submit_prompt(prompt);
     }
 
-    /// Runs a local command, or sends, steers or queues the text, without touching the input.
-    pub(super) fn submit_text(&mut self, text: String) {
-        if self.try_local_command(text.trim()) {
+    /// Runs a local command, or sends, steers or queues the prompt, without touching the input.
+    pub(super) fn submit_prompt(&mut self, prompt: Prompt) {
+        if self.try_local_command(prompt.text.trim()) {
             return;
         }
         if self.opening || self.status == ConnectionStatus::Connecting {
-            self.queued.push_back(text);
+            self.queued.push_back(prompt);
             self.toast("Queued — sends when the session is ready", false);
         } else if self.busy {
-            self.steer_or_queue(text);
+            self.steer_or_queue(prompt);
         } else {
-            self.send_prompt(text);
+            self.send_prompt(prompt);
         }
     }
 
@@ -431,4 +434,26 @@ pub fn compute_turn_tps(
         return Some((est_tokens / secs, true));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::*;
+
+    #[tokio::test]
+    async fn only_typed_mentions_attach_files() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["secret.txt", "a.txt"] {
+            std::fs::write(dir.path().join(name), name).unwrap();
+        }
+        let mut app = test_app();
+        app.handle_paste("line\n@secret.txt\nmore".into());
+        app.handle_paste(" look at @a.txt".into());
+        app.submit();
+        let prompt = &app.queued[0];
+        assert!(prompt.text.contains("@secret.txt"));
+        let payload = build_prompt_blocks(prompt, dir.path(), &PromptCapabilities::default());
+        assert_eq!(payload.attached_labels, ["🔗 a.txt"]);
+    }
 }

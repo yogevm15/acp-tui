@@ -592,7 +592,7 @@ impl App {
         self.apply_session_overrides(opened.kind);
 
         if let Some(prompt) = self.initial_prompt.take() {
-            self.queued.push_front(prompt);
+            self.queued.push_front(prompt.into());
         }
         self.send_next_queued();
         self.dirty = true;

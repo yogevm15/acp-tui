@@ -113,8 +113,10 @@ pub(super) fn pad_bg(mut line: Line<'static>, width: usize, bg: Color) -> Line<'
         }
     }
     if w < width {
-        line.spans
-            .push(Span::styled(" ".repeat(width - w), Style::default().bg(bg)));
+        line.spans.push(decoration(Span::styled(
+            " ".repeat(width - w),
+            Style::default().bg(bg),
+        )));
     }
     line
 }
@@ -127,7 +129,8 @@ pub(super) fn plain_wrap(
     first: Vec<Span<'static>>,
     cont: Vec<Span<'static>>,
 ) -> Vec<Line<'static>> {
-    let mut first = Some(first);
+    let mut first = Some(first.into_iter().map(decoration).collect::<Vec<_>>());
+    let cont: Vec<Span<'static>> = cont.into_iter().map(decoration).collect();
     strip_ansi(text)
         .split('\n')
         .flat_map(|raw| {
@@ -146,6 +149,7 @@ pub(super) fn prefix_lines(
     first: Span<'static>,
     cont: Span<'static>,
 ) -> Vec<Line<'static>> {
+    let (first, cont) = (decoration(first), decoration(cont));
     lines
         .into_iter()
         .enumerate()
@@ -173,13 +177,6 @@ pub(super) fn relative_time(ts: &str) -> String {
     } else {
         dt.format("%Y-%m-%d").to_string()
     }
-}
-
-pub(super) fn line_plain_text(line: &Line<'_>) -> String {
-    line.spans
-        .iter()
-        .map(|s| s.content.as_ref())
-        .collect::<String>()
 }
 
 pub(super) fn format_nonempty_json(val: &serde_json::Value) -> Option<String> {

@@ -3,8 +3,10 @@ use crate::app::App;
 use crate::config::load_agents;
 use crate::state::{ActiveModal, TimelineItem, ToolCallCard};
 use crate::test_support::*;
-use crate::ui::composer::{Composer, build_prompt_blocks, fuzzy_score, rank_candidates};
+use crate::ui::composer::Composer;
+use crate::ui::fuzzy::{fuzzy_score, rank_candidates};
 use crate::ui::markdown::{render_markdown, render_unified_diff, strip_ansi};
+use crate::ui::mentions::build_prompt_blocks;
 use crate::ui::theme::Theme;
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use std::time::{Duration, Instant};
@@ -100,7 +102,7 @@ fn prompt_blocks_embed_mentioned_files() {
         embedded_context: true,
         ..Default::default()
     };
-    let p = build_prompt_blocks("look @a.txt:2-3 and @missing.rs", dir.path(), &caps);
+    let p = build_prompt_blocks(&"look @a.txt:2-3 and @missing.rs".into(), dir.path(), &caps);
     assert_eq!(p.blocks.len(), 2);
     match &p.blocks[1] {
         ContentBlock::Resource { resource } => {
@@ -108,7 +110,11 @@ fn prompt_blocks_embed_mentioned_files() {
         }
         other => panic!("unexpected {other:?}"),
     }
-    let p2 = build_prompt_blocks("look @a.txt", dir.path(), &PromptCapabilities::default());
+    let p2 = build_prompt_blocks(
+        &"look @a.txt".into(),
+        dir.path(),
+        &PromptCapabilities::default(),
+    );
     assert!(matches!(p2.blocks[1], ContentBlock::ResourceLink { .. }));
 }
 
@@ -211,7 +217,7 @@ pub(crate) fn draw_every_view_at_all_sizes(app: &mut App) {
         );
     }
     app.queued.extend([
-        "queued one".to_string(),
+        "queued one".into(),
         "queued two".into(),
         "queued three".into(),
         "queued four".into(),
@@ -421,7 +427,7 @@ fn help_modal_expands_and_wraps_without_clipping() {
         "Slash commands (agent + TUI); /model, /mode, /thinking, /agent, /theme complete values"
     ));
     assert!(wide.contains("Interrupt the running turn (esc esc clears the input)"));
-    assert!(wide.contains("Clear input · interrupt · press twice to quit"));
+    assert!(wide.contains("Copy the selection · clear input · interrupt · press twice to quit"));
     assert!(wide.contains("Quit (empty input)"));
 
     // Narrower terminal: wraps descriptions cleanly instead of clipping, and clamps scroll.
@@ -546,7 +552,7 @@ fn drag_select_highlights_and_copies_without_collapsing_tools() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(copied, "Alpha line one\n\n  Beta");
+    assert_eq!(copied, "Alpha line one\n\nBeta");
     assert!(app.toasts.iter().any(|t| t.text.contains("Copied")));
 
     // Ctrl+C while selection is active copies the selection and clears it without touching composer.
@@ -564,7 +570,7 @@ fn drag_select_highlights_and_copies_without_collapsing_tools() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(copied, "Alpha line one\n\n  Beta");
+    assert_eq!(copied, "Alpha line one\n\nBeta");
     app.composer.clear();
 
     // Drag inside an expanded tool call: copies text WITHOUT collapsing the tool call!

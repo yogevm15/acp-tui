@@ -506,7 +506,10 @@ pub(super) const HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
                 "/",
                 "Slash commands (agent + TUI); /model, /mode, /thinking, /agent, /theme complete values",
             ),
-            ("@path", "Attach a file (@file:10-20 for a line range)"),
+            (
+                "@path",
+                "Attach a file (@file:10-20 for lines, @\"my file\" for spaces)",
+            ),
         ],
     ),
     (
@@ -523,7 +526,7 @@ pub(super) const HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("ctrl+s", "Browse, resume and delete sessions"),
             (
                 "/undo · /rewind",
-                "Undo last turn or rewind to an earlier message to edit it",
+                "Undo the last turn or go back to an earlier message, and restore the files edited since",
             ),
         ],
     ),
@@ -532,12 +535,14 @@ pub(super) const HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("ctrl+p", "Command palette"),
             ("click step", "Expand / collapse a tool or thinking step"),
+            ("drag", "Select and copy text"),
             ("ctrl+o", "Expand / collapse all tool outputs"),
             ("ctrl+t", "Expand / collapse all thinking"),
             ("ctrl+b", "Toggle the sidebar"),
             ("pgup / pgdn · shift+↑↓ · wheel", "Scroll the conversation"),
             ("ctrl+home / ctrl+end", "Jump to the top / bottom"),
             ("F12", "ACP protocol log"),
+            ("F1 · ?", "This help (? only with an empty input)"),
         ],
     ),
     (
@@ -553,7 +558,10 @@ pub(super) const HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
     (
         "App",
         &[
-            ("ctrl+c", "Clear input · interrupt · press twice to quit"),
+            (
+                "ctrl+c",
+                "Copy the selection · clear input · interrupt · press twice to quit",
+            ),
             ("ctrl+d", "Quit (empty input)"),
         ],
     ),

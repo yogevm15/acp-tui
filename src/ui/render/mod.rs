@@ -13,6 +13,7 @@ use crate::app::{App, short_id};
 use crate::state::*;
 use crate::ui::composer::WrappedInput;
 use crate::ui::markdown::{render_markdown, render_unified_diff, strip_ansi, wrap_styled_spans};
+use crate::ui::selectable::{decoration, selected_columns, selected_ranges, selected_rows};
 use crate::ui::theme::Theme;
 use composer::*;
 use modals::*;
@@ -30,9 +31,9 @@ use sidebar::*;
 use std::collections::HashMap;
 use std::time::Duration;
 use text::*;
-pub use timeline::timeline_text;
+pub use timeline::timeline_lines;
 use timeline::*;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 const SIDEBAR_WIDTH: u16 = 38;
 const MAX_TOAST_LINES: usize = 4;
@@ -62,6 +63,7 @@ fn render_stateful<W: StatefulWidget>(f: &mut Frame, widget: W, area: Rect, stat
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
+    let selected = app.selected_text();
     let last_hit = std::mem::take(&mut app.timeline_hit);
 
     let t = app.theme.clone();
@@ -101,7 +103,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     } else {
         rows[1]
     };
-    draw_timeline(f, app, body, &last_hit);
+    draw_timeline(f, app, body, &last_hit, selected.as_deref());
     draw_queue(f, app, rows[2]);
     draw_activity(f, app, rows[3], show_sidebar);
     app.timeline_hit.activity_rect = rows[3].intersection(area);
@@ -117,14 +119,14 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
 
     replace_control_characters(f.buffer_mut());
-    capture_screen_text(f.buffer_mut(), &mut app.last_screen_buf);
+    app.last_screen_buf.clone_from(f.buffer_mut());
+    app.clear_changed_selection(selected.as_deref());
     if let Some(SelectionState::Screen {
         region,
         anchor,
         focus,
-        moved,
     }) = &app.selection
-        && (*moved || anchor != focus)
+        && anchor != focus
     {
         highlight_screen_selection(f.buffer_mut(), *region, *anchor, *focus, t.selection_bg);
     }
@@ -193,7 +195,7 @@ fn draw_queue(f: &mut Frame, app: &App, area: Rect) {
             Line::from(vec![
                 Span::styled("  ⏳ ", Style::default().fg(t.accent)),
                 Span::styled(
-                    truncate_w(&q.replace('\n', " ⏎ "), w.saturating_sub(24)),
+                    truncate_w(&q.text.replace('\n', " ⏎ "), w.saturating_sub(24)),
                     Style::default().fg(t.text_muted),
                 ),
             ])
@@ -461,7 +463,8 @@ mod tests {
     #[test]
     fn queue_counts_hidden_messages_and_says_what_it_waits_for() {
         let mut app = test_app();
-        app.queued.extend((0..5).map(|i| format!("queued-{i}")));
+        app.queued
+            .extend((0..5).map(|i| format!("queued-{i}").into()));
         app.busy = true;
         let text = screen(&mut app, 140, 30).join("\n");
         assert!(text.contains("queued-2") && !text.contains("queued-3"));

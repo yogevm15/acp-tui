@@ -12,6 +12,7 @@ pub use highlight::highlight_code_block;
 pub use wrap::wrap_styled_spans;
 
 use crate::ui::cells;
+use crate::ui::selectable::decoration;
 use crate::ui::theme::Theme;
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};
@@ -430,7 +431,7 @@ impl<'a> Renderer<'a> {
             let style = Style::default()
                 .fg(self.heading_color(level))
                 .add_modifier(Modifier::BOLD);
-            first.push(Span::styled(bar, style));
+            first.push(decoration(Span::styled(bar, style)));
             cont.push(Span::raw("  "));
         }
         self.lines
@@ -443,10 +444,10 @@ impl<'a> Renderer<'a> {
         let mut first = Some(self.prefix(true));
         let cont = self.prefix(false);
         let width = self.max_width.saturating_sub(spans_width(&cont));
-        for line in render(width) {
-            let mut spans = first.take().unwrap_or_else(|| cont.clone());
-            spans.extend(line.spans);
-            self.lines.push(Line::from(spans));
+        for mut line in render(width) {
+            let prefix = first.take().unwrap_or_else(|| cont.clone());
+            line.spans.splice(0..0, prefix);
+            self.lines.push(line);
         }
         self.needs_gap = true;
     }
@@ -468,7 +469,10 @@ impl<'a> Renderer<'a> {
                     (Span::raw(" ".repeat(*marker_w)), *marker_w)
                 }
                 Container::Quote => (
-                    Span::styled(QUOTE_BAR, Style::default().fg(self.theme.accent)),
+                    decoration(Span::styled(
+                        QUOTE_BAR,
+                        Style::default().fg(self.theme.accent),
+                    )),
                     cells::width(QUOTE_BAR),
                 ),
             };

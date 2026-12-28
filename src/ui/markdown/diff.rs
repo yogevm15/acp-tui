@@ -3,6 +3,7 @@
 use super::strip_ansi;
 use super::wrap::truncate;
 use crate::ui::cells;
+use crate::ui::selectable::decoration;
 use crate::ui::theme::Theme;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -186,10 +187,10 @@ impl LineStyle<'_> {
 
     fn gutter(&self, old: &str, new: &str) -> Span<'static> {
         let w = self.number_w;
-        Span::styled(
+        decoration(Span::styled(
             format!("{old:>w$} {new:>w$} │"),
             Style::default().fg(self.theme.text_dim),
-        )
+        ))
     }
 }
 

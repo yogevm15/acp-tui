@@ -2,6 +2,7 @@
 
 use super::strip_ansi;
 use crate::ui::cells;
+use crate::ui::selectable::{continuation, decoration};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use std::ops::Range;
@@ -52,32 +53,37 @@ pub(super) fn wrap(
             span.content = strip_ansi(&span.content).replace('\n', " ").into();
         }
     }
+    let cont_prefix: Vec<_> = cont_prefix.into_iter().map(decoration).collect();
     let mut cur_w = spans_width(&first_prefix);
-    let mut cur = first_prefix;
+    let mut cur = Line::from(first_prefix);
     if cur_w + spans_width(&spans) <= width {
-        cur.extend(spans);
-        return vec![Line::from(cur)];
+        cur.spans.extend(spans);
+        return vec![cur];
     }
     let cont_w = spans_width(&cont_prefix);
     let mut lines = Vec::new();
     let mut has_word = false;
+    let mut dropped_space = false;
+    let next_line = |after_space| continuation(Line::from(cont_prefix.clone()), after_space);
 
     for token in tokenize(&spans) {
         if cur_w + token.width > width {
             if token.blank {
                 // Spaces at a line break are dropped; the next word starts a new line.
                 cur_w = cur_w.max(width);
+                dropped_space = true;
                 continue;
             }
             if has_word {
-                lines.push(Line::from(std::mem::replace(&mut cur, cont_prefix.clone())));
+                lines.push(std::mem::replace(&mut cur, next_line(dropped_space)));
                 cur_w = cont_w;
             }
         }
+        dropped_space = false;
         has_word |= !token.blank;
         if cur_w + token.width <= width {
             for (span, range) in token.pieces {
-                push_text(&mut cur, &span.content[range], span.style);
+                push_text(&mut cur.spans, &span.content[range], span.style);
             }
             cur_w += token.width;
             continue;
@@ -86,15 +92,15 @@ pub(super) fn wrap(
         for (span, range) in token.pieces {
             for (_, g, w) in cells::graphemes(&span.content[range]) {
                 if cur_w + w > width && cur_w > cont_w {
-                    lines.push(Line::from(std::mem::replace(&mut cur, cont_prefix.clone())));
+                    lines.push(std::mem::replace(&mut cur, next_line(false)));
                     cur_w = cont_w;
                 }
-                push_text(&mut cur, g, span.style);
+                push_text(&mut cur.spans, g, span.style);
                 cur_w += w;
             }
         }
     }
-    lines.push(Line::from(cur));
+    lines.push(cur);
     lines
 }
 

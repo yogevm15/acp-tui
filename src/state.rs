@@ -251,7 +251,7 @@ impl PaletteModalState {
             .iter()
             .map(|i| format!("{} {}", i.title, i.subtitle))
             .collect();
-        crate::ui::composer::rank_candidates(&self.query, &keys)
+        crate::ui::fuzzy::rank_candidates(&self.query, &keys)
     }
 }
 
@@ -294,7 +294,7 @@ impl PickerModalState {
             .iter()
             .map(|i| format!("{} {}", i.label, i.id))
             .collect();
-        crate::ui::composer::rank_candidates(&self.query, &keys)
+        crate::ui::fuzzy::rank_candidates(&self.query, &keys)
     }
 
     /// Prompts that contain all words of the query, still ordered from new to old.
@@ -335,7 +335,7 @@ impl SessionPickerState {
                 )
             })
             .collect();
-        crate::ui::composer::rank_candidates(&self.query, &keys)
+        crate::ui::fuzzy::rank_candidates(&self.query, &keys)
     }
 
     pub fn remove(&mut self, session_id: &str) {
@@ -460,7 +460,7 @@ pub struct RewindModalState {
 impl RewindModalState {
     pub fn filtered_indices(&self) -> Vec<usize> {
         let keys: Vec<String> = self.entries.iter().map(|e| e.text.clone()).collect();
-        crate::ui::composer::rank_candidates(&self.query, &keys)
+        crate::ui::fuzzy::rank_candidates(&self.query, &keys)
     }
 }
 
@@ -482,7 +482,7 @@ pub enum ActiveModal {
 // Autocomplete Popup State (Inline above Composer for `/` and `@`)
 // ============================================================================
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompletionPopupKind {
     SlashCommand,
     CommandArg,
@@ -501,6 +501,8 @@ pub struct CompletionCandidate {
 #[derive(Debug, Clone)]
 pub struct CompletionPopup {
     pub kind: CompletionPopupKind,
+    /// What was typed when these candidates were found.
+    pub query: String,
     pub candidates: Vec<CompletionCandidate>,
     pub selected: usize,
 }
@@ -554,27 +556,30 @@ pub struct TimelinePos {
     pub col: usize,
 }
 
+/// Selected text, from `anchor` to `focus`, both inclusive.
 #[derive(Debug, Clone)]
 pub enum SelectionState {
+    /// Part of the conversation. It moves with the text when the view scrolls.
     Timeline {
         anchor: TimelinePos,
         focus: TimelinePos,
-        moved: bool,
-        pending_toggle: Option<(usize, Option<usize>)>,
+        /// The step to expand or collapse if this turns out to be a click.
+        clicked_step: Option<usize>,
     },
+    /// Screen cells `(column, row)` within one region, such as the sidebar.
     Screen {
         region: Rect,
         anchor: (u16, u16),
         focus: (u16, u16),
-        moved: bool,
     },
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct ScreenTextBuffer {
-    pub width: u16,
-    pub height: u16,
-    pub cells: Vec<Option<String>>,
+/// The left mouse button is down.
+#[derive(Debug, Clone, Copy)]
+pub struct MouseDrag {
+    /// The cell where the button was pressed.
+    pub origin: (u16, u16),
+    pub moved: bool,
 }
 
 #[derive(Debug, Clone, Copy)]

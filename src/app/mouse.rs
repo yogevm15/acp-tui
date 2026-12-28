@@ -1,435 +1,369 @@
 //! Mouse handling and text selection.
 
 use super::*;
+use crate::ui::render::timeline_lines;
+use crate::ui::selectable::{copy_screen_text, copy_text};
+use ratatui::layout::Position;
 
 impl App {
-    pub(super) fn effective_timeline_start(&self) -> usize {
-        self.last_total_lines
-            .saturating_sub(self.last_timeline_height + self.scroll_from_bottom)
+    fn timeline_pos_from_mouse(&self, column: u16, row: u16) -> TimelinePos {
+        let inner = self.timeline_hit.inner_rect;
+        let (column, row) = clamp_to_rect(column, row, inner);
+        TimelinePos {
+            line: (self.timeline_hit.visible_start + (row - inner.y) as usize)
+                .min(self.last_total_lines.saturating_sub(1)),
+            col: (column - inner.x) as usize,
+        }
     }
 
-    pub(super) fn timeline_pos_from_mouse(&self, column: u16, row: u16) -> TimelinePos {
-        let inner = self.timeline_hit.inner_rect;
-        let max_line = self.last_total_lines.saturating_sub(1);
-        let eff_start = self.effective_timeline_start();
-        let row_offset = if inner.height == 0 {
-            0
-        } else {
-            let max_y = inner.y.saturating_add(inner.height).saturating_sub(1);
-            row.clamp(inner.y, max_y).saturating_sub(inner.y) as usize
-        };
-        let line = eff_start.saturating_add(row_offset).min(max_line);
-        let col = column.saturating_sub(inner.x).min(inner.width) as usize;
-        TimelinePos { line, col }
+    /// The selection in the timeline as `(first, last)`.
+    pub fn timeline_selection(&self) -> Option<(TimelinePos, TimelinePos)> {
+        match self.selection {
+            Some(SelectionState::Timeline { anchor, focus, .. }) if anchor != focus => {
+                Some((anchor.min(focus), anchor.max(focus)))
+            }
+            _ => None,
+        }
     }
 
     pub fn clear_selection(&mut self) {
-        if self.selection.take().is_some() {
-            self.dirty = true;
-        }
-        self.selection_dragging = false;
-    }
-
-    fn timeline_selection(&self, anchor: TimelinePos, focus: TimelinePos) -> String {
-        let first = anchor.line.min(focus.line);
-        let last = anchor.line.max(focus.line);
-        let lines = crate::ui::render::timeline_text(self, first..last + 1);
-        let relative = |pos: TimelinePos| TimelinePos {
-            line: pos.line - first,
-            ..pos
-        };
-        extract_timeline_selection(&lines, relative(anchor), relative(focus))
+        self.selection = None;
+        self.mouse_drag = None;
     }
 
     pub fn selected_text(&self) -> Option<String> {
-        let sel = self.selection.as_ref()?;
-        let text = match sel {
-            SelectionState::Timeline { anchor, focus, .. } => {
-                if anchor == focus {
-                    return None;
-                }
-                self.timeline_selection(*anchor, *focus)
+        let text = match self.selection.as_ref()? {
+            SelectionState::Timeline { .. } => {
+                let (first, last) = self.timeline_selection()?;
+                let lines = timeline_lines(self, first.line..last.line + 1);
+                let relative = |pos: TimelinePos| TimelinePos {
+                    line: pos.line - first.line,
+                    ..pos
+                };
+                copy_text(&lines, relative(first), relative(last))
             }
+            SelectionState::Screen { anchor, focus, .. } if anchor == focus => return None,
             SelectionState::Screen {
                 region,
                 anchor,
                 focus,
-                moved,
-            } => {
-                if !(*moved || anchor != focus) || anchor == focus {
-                    return None;
-                }
-                extract_screen_selection(&self.last_screen_buf, *region, *anchor, *focus)
-            }
+            } => copy_screen_text(&self.last_screen_buf, *region, *anchor, *focus),
         };
         (!text.is_empty()).then_some(text)
     }
 
+    /// Clears a selection whose text is no longer `before`, as it was drawn in the last frame.
+    pub fn clear_changed_selection(&mut self, before: Option<&str>) {
+        if self.mouse_drag.is_none() && self.selected_text().as_deref() != before {
+            self.clear_selection();
+        }
+    }
+
     pub fn handle_mouse(&mut self, ev: MouseEvent) {
-        let contains = |r: Rect| {
-            ev.column >= r.x
-                && ev.column < r.x.saturating_add(r.width)
-                && ev.row >= r.y
-                && ev.row < r.y.saturating_add(r.height)
-        };
         match ev.kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                self.clear_selection();
-                if self.modal.is_some() {
-                    if let Some(region) = self.timeline_hit.modal_rect
-                        && contains(region)
-                    {
-                        self.selection = Some(SelectionState::Screen {
-                            region,
-                            anchor: (ev.column, ev.row),
-                            focus: (ev.column, ev.row),
-                            moved: false,
-                        });
-                        self.selection_dragging = true;
-                    }
-                    return;
+            MouseEventKind::Down(MouseButton::Left) => self.on_mouse_down(ev.column, ev.row),
+            MouseEventKind::Drag(MouseButton::Left) => self.on_mouse_drag(ev.column, ev.row),
+            MouseEventKind::Up(MouseButton::Left) => self.on_mouse_up(ev.column, ev.row),
+            MouseEventKind::ScrollUp => match self.modal.as_mut() {
+                Some(ActiveModal::Logs(l)) => l.scroll = l.scroll.saturating_add(3),
+                Some(ActiveModal::Permission(p)) => {
+                    p.diff_scroll = p.diff_scroll.saturating_sub(3);
                 }
-                if self.timeline_hit.completion_rect.is_some_and(contains)
-                    || self.timeline_hit.toast_rects.iter().copied().any(contains)
-                {
-                    return;
+                Some(ActiveModal::Help(h)) => h.scroll = h.scroll.saturating_sub(3),
+                None => self.scroll_up(3),
+                _ => {}
+            },
+            MouseEventKind::ScrollDown => match self.modal.as_mut() {
+                Some(ActiveModal::Logs(l)) => l.scroll = l.scroll.saturating_sub(3),
+                Some(ActiveModal::Permission(p)) => {
+                    p.diff_scroll = p.diff_scroll.saturating_add(3);
                 }
-                if self.timeline_hit.jump_pill_rect.is_some_and(contains) {
-                    self.scroll_from_bottom = 0;
-                    self.dirty = true;
-                    return;
-                }
-                if contains(self.timeline_hit.activity_rect)
-                    && let Some(idx) = self.active_step_index()
-                {
-                    if self.scroll_from_bottom > 0 {
-                        self.scroll_from_bottom = 0;
-                        self.toggle_item_expanded(idx, None);
-                    } else {
-                        let start = self
-                            .timeline_hit
-                            .spans
-                            .iter()
-                            .find(|s| s.item_idx == idx)
-                            .map(|s| s.start_line);
-                        self.toggle_item_expanded(idx, start);
-                    }
-                    return;
-                }
-                if contains(self.timeline_hit.view_rect) && self.last_total_lines > 0 {
-                    let pos = self.timeline_pos_from_mouse(ev.column, ev.row);
-                    let pending_toggle = self
-                        .timeline_hit
-                        .spans
-                        .iter()
-                        .find(|s| pos.line >= s.start_line && pos.line < s.end_line)
-                        .filter(|s| s.expandable)
-                        .map(|s| (s.item_idx, Some(s.start_line)));
-                    self.selection = Some(SelectionState::Timeline {
-                        anchor: pos,
-                        focus: pos,
-                        moved: false,
-                        pending_toggle,
-                    });
-                    self.selection_dragging = true;
-                    return;
-                }
-                if let Some(region) = self
-                    .timeline_hit
-                    .sidebar_rect
-                    .filter(|&r| contains(r))
-                    .or_else(|| self.timeline_hit.composer_rect.filter(|&r| contains(r)))
-                {
-                    self.selection = Some(SelectionState::Screen {
-                        region,
-                        anchor: (ev.column, ev.row),
-                        focus: (ev.column, ev.row),
-                        moved: false,
-                    });
-                    self.selection_dragging = true;
-                }
-            }
-            MouseEventKind::Drag(MouseButton::Left) => {
-                if !self.selection_dragging {
-                    return;
-                }
-                let inner = self.timeline_hit.inner_rect;
-                match self.selection.as_ref() {
-                    Some(SelectionState::Timeline { .. }) => {
-                        if inner.height > 0 {
-                            if ev.row < inner.y {
-                                self.scroll_up((inner.y - ev.row).min(3) as usize);
-                            } else {
-                                let bottom = inner.y.saturating_add(inner.height);
-                                if ev.row >= bottom {
-                                    self.scroll_down(
-                                        (ev.row - bottom.saturating_sub(1)).min(3) as usize
-                                    );
-                                }
-                            }
-                        }
-                        let pos = self.timeline_pos_from_mouse(ev.column, ev.row);
-                        if let Some(SelectionState::Timeline {
-                            anchor,
-                            focus,
-                            moved,
-                            pending_toggle,
-                        }) = self.selection.as_mut()
-                        {
-                            if pos != *anchor {
-                                *moved = true;
-                                *pending_toggle = None;
-                            }
-                            *focus = pos;
-                            self.dirty = true;
-                        }
-                    }
-                    Some(SelectionState::Screen { region, .. }) => {
-                        let region = *region;
-                        let clamped = clamp_to_rect(ev.column, ev.row, region);
-                        if let Some(SelectionState::Screen {
-                            anchor,
-                            focus,
-                            moved,
-                            ..
-                        }) = self.selection.as_mut()
-                        {
-                            if clamped != *anchor {
-                                *moved = true;
-                            }
-                            *focus = clamped;
-                            self.dirty = true;
-                        }
-                    }
-                    None => {}
-                }
-            }
-            MouseEventKind::Up(MouseButton::Left) => {
-                if !self.selection_dragging {
-                    return;
-                }
-                self.selection_dragging = false;
-                self.dirty = true;
-
-                let computed_timeline_focus = (self.last_total_lines > 0)
-                    .then(|| self.timeline_pos_from_mouse(ev.column, ev.row));
-                let mut toggle_target: Option<(usize, Option<usize>)> = None;
-                let mut copied_text: Option<String> = None;
-                let mut clear = false;
-
-                match self.selection.as_mut() {
-                    Some(SelectionState::Timeline {
-                        anchor,
-                        focus,
-                        moved,
-                        pending_toggle,
-                    }) => {
-                        if let Some(pos) = computed_timeline_focus {
-                            *focus = pos;
-                        }
-                        let end_pos = *focus;
-                        let start_pos = *anchor;
-                        let was_moved = *moved;
-                        let pending = *pending_toggle;
-                        *pending_toggle = None;
-
-                        if start_pos != end_pos {
-                            let text = self.timeline_selection(start_pos, end_pos);
-                            if !text.is_empty() {
-                                copied_text = Some(text);
-                            } else {
-                                clear = true;
-                            }
-                        } else {
-                            clear = true;
-                            if !was_moved {
-                                toggle_target = pending;
-                            }
-                        }
-                    }
-                    Some(SelectionState::Screen {
-                        region,
-                        anchor,
-                        focus,
-                        moved,
-                    }) => {
-                        let end_pos = clamp_to_rect(ev.column, ev.row, *region);
-                        *focus = end_pos;
-                        if (*moved || *anchor != end_pos) && *anchor != end_pos {
-                            let text = extract_screen_selection(
-                                &self.last_screen_buf,
-                                *region,
-                                *anchor,
-                                end_pos,
-                            );
-                            if !text.is_empty() {
-                                copied_text = Some(text);
-                            } else {
-                                clear = true;
-                            }
-                        } else {
-                            clear = true;
-                        }
-                    }
-                    None => {}
-                }
-
-                if clear {
-                    self.selection = None;
-                }
-                if let Some(text) = copied_text {
-                    self.copy_to_clipboard(&text, "Copied to clipboard");
-                } else if let Some((item_idx, start_line)) = toggle_target {
-                    self.toggle_item_expanded(item_idx, start_line);
-                }
-            }
-            MouseEventKind::ScrollUp => {
-                self.dirty = true;
-                match self.modal.as_mut() {
-                    Some(ActiveModal::Logs(l)) => l.scroll = l.scroll.saturating_add(3),
-                    Some(ActiveModal::Permission(p)) => {
-                        p.diff_scroll = p.diff_scroll.saturating_sub(3)
-                    }
-                    Some(ActiveModal::Help(h)) => h.scroll = h.scroll.saturating_sub(3),
-                    None => self.scroll_up(3),
-                    _ => {}
-                }
-            }
-            MouseEventKind::ScrollDown => {
-                self.dirty = true;
-                match self.modal.as_mut() {
-                    Some(ActiveModal::Logs(l)) => l.scroll = l.scroll.saturating_sub(3),
-                    Some(ActiveModal::Permission(p)) => {
-                        p.diff_scroll = p.diff_scroll.saturating_add(3)
-                    }
-                    Some(ActiveModal::Help(h)) => h.scroll = h.scroll.saturating_add(3),
-                    None => self.scroll_down(3),
-                    _ => {}
-                }
-            }
-            _ => {}
+                Some(ActiveModal::Help(h)) => h.scroll = h.scroll.saturating_add(3),
+                None => self.scroll_down(3),
+                _ => {}
+            },
+            _ => return,
         }
+        self.dirty = true;
+    }
+
+    fn on_mouse_down(&mut self, column: u16, row: u16) {
+        self.clear_selection();
+        let hit = &self.timeline_hit;
+        let contains = |r: Rect| r.contains(Position::new(column, row));
+        let region = if self.modal.is_some() {
+            hit.modal_rect.filter(|&r| contains(r))
+        } else if hit.completion_rect.is_some_and(contains)
+            || hit.toast_rects.iter().copied().any(contains)
+        {
+            None
+        } else if hit.jump_pill_rect.is_some_and(contains) {
+            self.scroll_from_bottom = 0;
+            None
+        } else if contains(hit.activity_rect)
+            && let Some(idx) = self.active_step_index()
+        {
+            let start = self.item_start_line(idx);
+            // Following the end of the conversation shows the step anyway.
+            let start = start.filter(|_| self.scroll_from_bottom == 0);
+            self.scroll_from_bottom = 0;
+            self.toggle_item_expanded(idx, start);
+            None
+        } else if contains(hit.view_rect) && self.last_total_lines > 0 {
+            let line = hit.visible_start + row.saturating_sub(hit.inner_rect.y) as usize;
+            let clicked_step = hit
+                .spans
+                .iter()
+                .find(|s| s.expandable && (s.start_line..s.end_line).contains(&line))
+                .map(|s| s.item_idx);
+            let pos = self.timeline_pos_from_mouse(column, row);
+            self.start_selection(
+                (column, row),
+                SelectionState::Timeline {
+                    anchor: pos,
+                    focus: pos,
+                    clicked_step,
+                },
+            );
+            None
+        } else {
+            [hit.sidebar_rect, hit.composer_rect]
+                .into_iter()
+                .flatten()
+                .find(|&r| contains(r))
+        };
+        if let Some(region) = region {
+            self.start_selection(
+                (column, row),
+                SelectionState::Screen {
+                    region,
+                    anchor: (column, row),
+                    focus: (column, row),
+                },
+            );
+        }
+    }
+
+    fn start_selection(&mut self, origin: (u16, u16), selection: SelectionState) {
+        self.selection = Some(selection);
+        self.mouse_drag = Some(MouseDrag {
+            origin,
+            moved: false,
+        });
+    }
+
+    fn on_mouse_drag(&mut self, column: u16, row: u16) {
+        let Some(drag) = self.mouse_drag.as_mut() else {
+            return;
+        };
+        drag.moved |= drag.origin != (column, row);
+        if !drag.moved {
+            return;
+        }
+        if matches!(self.selection, Some(SelectionState::Timeline { .. })) {
+            self.scroll_towards(row);
+        }
+        self.extend_selection(column, row);
+    }
+
+    /// Scrolls when the mouse is dragged above or below the timeline.
+    fn scroll_towards(&mut self, row: u16) {
+        let inner = self.timeline_hit.inner_rect;
+        if inner.is_empty() {
+            return;
+        }
+        let above = inner.y.saturating_sub(row).min(3) as usize;
+        let below = (row + 1).saturating_sub(inner.bottom()).min(3) as usize;
+        self.scroll_up(above);
+        self.scroll_down(below);
+        self.timeline_hit.visible_start = self
+            .last_total_lines
+            .saturating_sub(self.last_timeline_height + self.scroll_from_bottom);
+    }
+
+    fn extend_selection(&mut self, column: u16, row: u16) {
+        let pos = self.timeline_pos_from_mouse(column, row);
+        match self.selection.as_mut() {
+            Some(SelectionState::Timeline { focus, .. }) => *focus = pos,
+            Some(SelectionState::Screen { region, focus, .. }) => {
+                *focus = clamp_to_rect(column, row, *region);
+            }
+            None => {}
+        }
+    }
+
+    fn on_mouse_up(&mut self, column: u16, row: u16) {
+        let Some(drag) = self.mouse_drag.take() else {
+            return;
+        };
+        // Compares screen cells, because the text may have moved below a mouse that did not.
+        if !drag.moved && drag.origin == (column, row) {
+            if let Some(SelectionState::Timeline {
+                clicked_step: Some(idx),
+                ..
+            }) = self.selection.take()
+            {
+                let start = self.item_start_line(idx);
+                self.toggle_item_expanded(idx, start);
+            }
+            return;
+        }
+        self.extend_selection(column, row);
+        match self.selected_text() {
+            Some(text) => self.copy_to_clipboard(&text, "Copied to clipboard"),
+            None => self.selection = None,
+        }
+    }
+
+    fn item_start_line(&self, idx: usize) -> Option<usize> {
+        self.timeline_hit
+            .spans
+            .iter()
+            .find(|s| s.item_idx == idx)
+            .map(|s| s.start_line)
     }
 }
 
-pub(super) fn clamp_to_rect(x: u16, y: u16, r: Rect) -> (u16, u16) {
-    if r.is_empty() {
-        return (x, y);
-    }
-    let cx = x.clamp(r.x, r.x.saturating_add(r.width).saturating_sub(1));
-    let cy = y.clamp(r.y, r.y.saturating_add(r.height).saturating_sub(1));
-    (cx, cy)
+fn clamp_to_rect(x: u16, y: u16, r: Rect) -> (u16, u16) {
+    (
+        x.clamp(r.x, r.right().saturating_sub(1).max(r.x)),
+        y.clamp(r.y, r.bottom().saturating_sub(1).max(r.y)),
+    )
 }
 
-pub(super) fn extract_timeline_selection(
-    lines: &[String],
-    anchor: TimelinePos,
-    focus: TimelinePos,
-) -> String {
-    if lines.is_empty() || anchor == focus {
-        return String::new();
-    }
-    let (start, end) = if anchor <= focus {
-        (anchor, focus)
-    } else {
-        (focus, anchor)
-    };
-    let last_idx = lines.len().saturating_sub(1);
-    let s_line = start.line.min(last_idx);
-    let e_line = end.line.min(last_idx);
-    let mut out_lines = Vec::with_capacity(e_line - s_line + 1);
-    for line_idx in s_line..=e_line {
-        let text = &lines[line_idx];
-        let col_start = if line_idx == s_line { start.col } else { 0 };
-        let col_end = if line_idx == e_line {
-            end.col
-        } else {
-            usize::MAX
-        };
-        if col_start > col_end {
-            out_lines.push(String::new());
-            continue;
-        }
-        let mut line_out = String::new();
-        let mut cur_w = 0usize;
-        let mut prev_sel = false;
-        for ch in text.chars() {
-            let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-            let selected = if cw == 0 {
-                prev_sel
-            } else {
-                cur_w <= col_end && cur_w + cw > col_start
-            };
-            prev_sel = selected;
-            if selected {
-                line_out.push(ch);
-            }
-            cur_w += cw;
-        }
-        out_lines.push(line_out.trim_end().to_string());
-    }
-    let joined = out_lines.join("\n");
-    if joined.trim().is_empty() {
-        String::new()
-    } else {
-        joined
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::*;
 
-pub(super) fn extract_screen_selection(
-    buf: &ScreenTextBuffer,
-    region: Rect,
-    anchor: (u16, u16),
-    focus: (u16, u16),
-) -> String {
-    if buf.width == 0 || buf.height == 0 || region.is_empty() || anchor == focus {
-        return String::new();
+    fn mouse(app: &mut App, kind: fn(MouseButton) -> MouseEventKind, (column, row): (u16, u16)) {
+        app.handle_mouse(MouseEvent {
+            kind: kind(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
     }
-    let a = (anchor.1, anchor.0);
-    let b = (focus.1, focus.0);
-    let (start, end) = if a <= b { (a, b) } else { (b, a) };
-    let r_left = region.x;
-    let r_right = region
-        .x
-        .saturating_add(region.width)
-        .saturating_sub(1)
-        .min(buf.width.saturating_sub(1));
-    let r_top = region.y;
-    let r_bottom = region
-        .y
-        .saturating_add(region.height)
-        .saturating_sub(1)
-        .min(buf.height.saturating_sub(1));
 
-    let mut out_lines = Vec::new();
-    for y in start.0.max(r_top)..=end.0.min(r_bottom) {
-        let x0 = if y == start.0 {
-            start.1.max(r_left)
-        } else {
-            r_left
-        };
-        let x1 = if y == end.0 {
-            end.1.min(r_right)
-        } else {
-            r_right
-        };
-        if x0 > x1 {
-            out_lines.push(String::new());
-            continue;
-        }
-        let mut row_s = String::new();
-        for x in x0..=x1 {
-            let idx = y as usize * buf.width as usize + x as usize;
-            if let Some(Some(sym)) = buf.cells.get(idx) {
-                row_s.push_str(sym);
-            }
-        }
-        out_lines.push(row_s.trim_end().to_string());
+    fn drag(app: &mut App, from: (u16, u16), to: (u16, u16)) {
+        mouse(app, MouseEventKind::Down, from);
+        mouse(app, MouseEventKind::Drag, to);
+        mouse(app, MouseEventKind::Up, to);
     }
-    let joined = out_lines.join("\n");
-    if joined.trim().is_empty() {
-        String::new()
-    } else {
-        joined
+
+    /// The text copied since the last call.
+    fn copied(app: &mut App) -> Option<String> {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(app.pending_osc52.take()?)
+            .unwrap();
+        Some(String::from_utf8(bytes).unwrap())
+    }
+
+    fn draw(app: &mut App) -> Vec<String> {
+        screen(app, 80, 30)
+    }
+
+    /// The position of `text`, for lines with only narrow characters before it.
+    fn find(rows: &[String], text: &str) -> (u16, u16) {
+        let row = rows.iter().position(|r| r.contains(text)).unwrap();
+        let col = rows[row][..rows[row].find(text).unwrap()].chars().count();
+        (col as u16, row as u16)
+    }
+
+    fn message(text: &str) -> TimelineItem {
+        TimelineItem::AssistantMessage {
+            id: None,
+            text: text.into(),
+            timestamp: chrono::Local::now(),
+        }
+    }
+
+    fn thought(text: &str) -> TimelineItem {
+        TimelineItem::AssistantThought {
+            id: None,
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn a_click_expands_the_step_although_output_scrolls_it_away() {
+        let mut app = test_app();
+        app.push_item(message(&"filler\n\n".repeat(20)));
+        app.push_item(thought("First.\nSecond."));
+        let at = find(&draw(&mut app), "First");
+        mouse(&mut app, MouseEventKind::Down, at);
+        app.push_item(message("more\n\noutput"));
+        draw(&mut app);
+        mouse(&mut app, MouseEventKind::Up, at);
+        assert_eq!(copied(&mut app), None);
+        assert!(app.is_item_expanded(1) && app.selection.is_none());
+        assert!(draw(&mut app).join("\n").contains("Second."));
+    }
+
+    #[test]
+    fn a_click_below_the_conversation_does_nothing() {
+        let mut app = test_app();
+        app.push_item(thought("First.\nSecond."));
+        let (col, row) = find(&draw(&mut app), "First");
+        let below = (col, row + 5);
+        mouse(&mut app, MouseEventKind::Down, below);
+        mouse(&mut app, MouseEventKind::Up, below);
+        assert!(!app.is_item_expanded(0));
+    }
+
+    #[test]
+    fn the_selection_ends_when_its_text_changes_or_the_user_types() {
+        let mut app = test_app();
+        app.push_item(thought("First.\nSecond."));
+        app.push_item(message("ALPHA beta"));
+        let select_alpha = |app: &mut App| {
+            let (col, row) = find(&draw(app), "ALPHA");
+            drag(app, (col, row), (col + 4, row));
+            assert_eq!(copied(app).as_deref(), Some("ALPHA"));
+            draw(app);
+            assert!(app.selection.is_some());
+        };
+
+        select_alpha(&mut app);
+        app.toggle_item_expanded(0, None);
+        draw(&mut app);
+        assert!(app.selection.is_none(), "the lines moved");
+
+        select_alpha(&mut app);
+        app.push_item(message("more"));
+        draw(&mut app);
+        assert!(app.selection.is_some(), "the lines did not move");
+        type_text(&mut app, "draft");
+        app.handle_key(ctrl('c'));
+        assert_eq!(copied(&mut app), None);
+        assert!(app.composer.is_empty());
+    }
+
+    #[test]
+    fn wide_characters_are_copied_from_the_screen_without_gaps() {
+        let mut app = test_app();
+        type_text(&mut app, "xy 你好世界");
+        let (col, row) = find(&draw(&mut app), "xy");
+        drag(&mut app, (col, row), (col + 10, row));
+        assert_eq!(copied(&mut app).as_deref(), Some("xy 你好世界"));
+    }
+
+    #[test]
+    fn esc_answers_a_request_that_arrives_while_text_is_selected() {
+        let mut app = test_app();
+        type_text(&mut app, "draft");
+        let (col, row) = find(&draw(&mut app), "draft");
+        drag(&mut app, (col, row), (col + 4, row));
+        assert!(app.selection.is_some());
+        let (responder, mut response) = tokio::sync::oneshot::channel();
+        app.on_permission_request(PendingPermission {
+            request: serde_json::from_value(serde_json::json!({
+                "sessionId": "s1", "toolCall": {"toolCallId": "t"}, "options": []
+            }))
+            .unwrap(),
+            responder,
+        });
+        app.handle_key(key(KeyCode::Esc));
+        assert!(response.try_recv().is_ok());
     }
 }

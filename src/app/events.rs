@@ -33,7 +33,7 @@ impl App {
             }
             AppMsg::PromptDone(result) => self.on_prompt_done(result),
             AppMsg::SteerResult {
-                text,
+                prompt,
                 attachments,
                 result,
             } => {
@@ -44,7 +44,7 @@ impl App {
                 if injected {
                     self.push_item(TimelineItem::UserMessage {
                         id: uuid::Uuid::new_v4().to_string(),
-                        text,
+                        text: prompt.text,
                         attachments,
                         timestamp: chrono::Local::now(),
                         steered: true,
@@ -57,10 +57,10 @@ impl App {
                         self.steering_unsupported = true;
                     }
                     if self.busy {
-                        self.queued.push_back(text);
+                        self.queued.push_back(prompt);
                         self.toast("Queued — sends after the current turn", false);
                     } else {
-                        self.send_prompt(text);
+                        self.send_prompt(prompt);
                     }
                 }
             }
@@ -95,8 +95,8 @@ impl App {
                     Err(e) => self.error(format!("Authentication failed: {}", e.user_message())),
                 }
             }
-            AppMsg::FileIndex(files) => {
-                self.file_index = Some(files);
+            AppMsg::FileIndex(index) => {
+                self.file_index = Some(index);
                 self.file_index_loading = false;
                 self.refresh_completion();
             }

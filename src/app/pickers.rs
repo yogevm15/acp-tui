@@ -502,7 +502,7 @@ impl App {
                 if has_hint {
                     self.composer.replace_text(&format!("/{name} "));
                 } else {
-                    self.submit_text(format!("/{name}"));
+                    self.submit_prompt(format!("/{name}").into());
                 }
             }
         }
@@ -622,7 +622,7 @@ mod tests {
         }
         app.composer.set_text("draft");
         app.run_palette_action(PaletteAction::SlashPrompt("compact".into()));
-        assert_eq!(app.queued, ["/compact"]);
+        assert_eq!(app.queued, [Prompt::from("/compact")]);
         assert_eq!(app.composer.text(), "draft");
 
         app.run_palette_action(PaletteAction::SlashPrompt("review".into()));
